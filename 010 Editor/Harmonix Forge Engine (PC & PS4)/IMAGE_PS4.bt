@@ -35,12 +35,12 @@ typedef struct {
     uint imageHeight <name="Image Height">;
     uint imageDepth  <name="Image Depth", comment="Depth Slices (1 for 2D Textures)">;
     FSkip(8); // Reserved
-} MipEntry <read=Str("Mip Dimensions: %ux%u | Mip Depth: %u", this.imageWidth, this.imageHeight, this.imageDepth)>;
+} IMAGE_PS4_MIP_ENTRY <read=Str("Mip Dimensions: %ux%u | Mip Depth: %u", this.imageWidth, this.imageHeight, this.imageDepth)>;
 
 typedef struct {
-    uint mipDataSize <name="Mip Map Data Size">;
+    uint mipDataSize          <name="Mip Map Data Size">;
     byte mipData[mipDataSize] <name="Mip Map Data">;
-} Mip <name="Mip", read=Str("Mip Data Size: %u", this.mipDataSize)>;
+} IMAGE_MIP <name="Mip", read=Str("Mip Data Size: %u bytes", this.mipDataSize)>;
 
 typedef struct {
     uint Version <comment="Always 6">;
@@ -49,7 +49,9 @@ typedef struct {
     uint Constant_008 <comment="One">;
     uint Constant_00C <comment="One">;
     uint Constant_010 <comment="Zero">;
-    uint Unknown_014  <comment="3 when it's a BC5 image | 0 if BC1 or BC3 | 6 if it's a PBR BC5 image">; // Some flag? The PBR images have some alpha related flag to them
+    
+    uint Variable_014 <comment="3 when it's a BC5 image | 0 if BC1 or BC3 | 6 if it's a PBR BC5 image">; // Some flag? The PBR images have some alpha related flag to them
+
     uint Constant_018 <comment="Zero">;
     uint Constant_01C <comment="Zero">;
     uint Constant_020 <comment="Zero">;
@@ -61,11 +63,15 @@ typedef struct {
     uint Constant_038 <comment="Zero">;
     uint Constant_03C <comment="Zero">;
     uint Constant_040 <comment="Zero">;
-    uint Unknown_044  <comment="3 when it's a BC5 image | 0 if BC1 or BC3 | 6 if it's a PBR BC5 image">; // Some flag? The PBR images have some alpha related flag to them
-    uint Unknown_048  <comment="3 when it's BC3 image | 0 if BC5 | 1 if BC1">;
-    uint Unknown_04C  <comment="1 when it's a BC5 or BC1 image | 3 if BC3">;
+
+    uint Variable_044 <comment="3 when it's a BC5 image | 0 if BC1 or BC3 | 6 if it's a PBR BC5 image">; // Some flag? The PBR images have some alpha related flag to them
+    uint Variable_048 <comment="3 when it's BC3 image | 0 if BC5 | 1 if BC1">;
+    uint Variable_04C <comment="1 when it's a BC5 or BC1 image | 3 if BC3">;
+
     uint Constant_050 <comment="Zero">;
-    uint Unknown_054  <comment="1 when it's a BC5 image | 2 if BC1 or BC3">;
+
+    uint Variable_054 <comment="1 when it's a BC5 image | 2 if BC1 or BC3">;
+
     uint Constant_058 <comment="Two">;
     uint Constant_05C <comment="Two">;
     uint Constant_060 <comment="Zero">;
@@ -85,16 +91,16 @@ typedef struct {
     uint Constant_080 <comment="Zero">;
 
     uint mipMapCount <name="Mip Map Count">;
-    MipEntry mipsMetadata[mipMapCount] <name="Mip Maps Metadata", optimize=false>;
+    IMAGE_PS4_MIP_ENTRY mipsMetadata[mipMapCount] <name="Mip Maps Metadata", optimize=false>;
 
     uint mipDataBlockCount <name="Mip Map Data Block Count", comment="Not always in sync with the actual mip map count">;
-} Header <name="Header">; // OMG SO MANY CONSTANTS!!11
+} IMAGE_PS4_HEADER; // OMG SO MANY CONSTANTS!!11
 
 //---------------------------------------------------------------------
 
 struct {
-    Header header;
-    Mip mipsImageData[header.mipMapCount] <optimize=false>;
+    IMAGE_PS4_HEADER Header;
+    IMAGE_MIP        mipsImageData[Header.mipMapCount] <optimize=false>;
 } IMAGE_PS4 <name="Harmonix Forge Engine (.bmp/.png_ps4) Image">;
 
 //---------------------------------------------------------------------

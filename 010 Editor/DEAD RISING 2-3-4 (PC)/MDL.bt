@@ -53,11 +53,10 @@
 //   [Unmapped] Havok collision (COL_*Shape ConvexHull / hkCollisionShapeMesh / hkpMoppCode / WeldingInfo)
 //              inside DR2's persistent.big is left to the entry table; decoding it is its own project.
 
-// Byte Order: On disk the magic reads 06 05 04 03 on little endian (PC) builds and 03 04 05 06 on big
-// endian (X360) builds. Detect the first byte instead of all of it.
+// Byte Order: On disk the magic reads 06 05 04 03 on little endian (PC) builds and 03 04 05 06 on big endian (X360) builds, Detect the first byte instead of all of it.
 if (ReadUByte(0) == 0x03) BigEndian(); else LittleEndian();
-
 #include "../Common.bt"
+
 local int   g_Game                  <hidden=true> = 4;  // 2 / 3 / 4, Automatically set in AssetPayload.
 local int   g_isDR3                 <hidden=true> = 0;  // Dialect flag (== g_Game 3), Automatically set in AssetPayload.
 local int64 g_persistentBase        <hidden=true> = -1; // Base of DR2's nested persistent.big, Automatically set in AssetPayload.
@@ -523,15 +522,14 @@ typedef struct (uint assetStart, uint Size) {
 // A read function would have to take CmdToken by reference and therefore be declared after it, 010 resolves the (read=) name at definition time, Not lazily.
 typedef struct {
     uint Token <format=hex>;
-    local uint   OPCODE   <hidden=true> = Token & 0xFF;
-    local uint   Argument <hidden=true> = Token >> 8;
+    local uint   OPCODE      <hidden=true> = Token & 0xFF;
+    local uint   Argument    <hidden=true> = Token >> 8;
     local string Description <hidden=true>;
 
-    if (OPCODE == 0x30 || OPCODE == 0x35 || OPCODE == 0x39) uint ResourceHash <name="Resource Hash", comment="Texture hash (0x30) or Shader hash (0x35 / 0x39)", format=hex>;
-
-    if      (OPCODE == 0x30) SPrintf(Description, "0x30 BIND_TEXTURE | Slot %u -> 0x%08X", Argument & 0xFF, ResourceHash);
-    else if (OPCODE == 0x35) SPrintf(Description, "0x35 BIND_SHADER (Pass 1) -> 0x%08X", ResourceHash);
-    else if (OPCODE == 0x39) SPrintf(Description, "0x39 BIND_SHADER (Pass 2) -> 0x%08X", ResourceHash);
+    if (OPCODE == 0x30 || OPCODE == 0x35 || OPCODE == 0x39) uint resourceHash <name="Resource Hash", comment="Texture hash (0x30) or Shader hash (0x35 / 0x39)", format=hex>;
+    if      (OPCODE == 0x30) SPrintf(Description, "0x30 BIND_TEXTURE | Slot %u -> 0x%08X", Argument & 0xFF, resourceHash);
+    else if (OPCODE == 0x35) SPrintf(Description, "0x35 BIND_SHADER (Pass 1) -> 0x%08X", resourceHash);
+    else if (OPCODE == 0x39) SPrintf(Description, "0x39 BIND_SHADER (Pass 2) -> 0x%08X", resourceHash);
     else                     SPrintf(Description, "0x%02X | Argument 0x%06X (Partial)", OPCODE, Argument);
 } CMDToken <read=Description>;
 

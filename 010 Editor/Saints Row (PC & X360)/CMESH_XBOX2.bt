@@ -87,7 +87,7 @@ typedef struct {
     FSkip(6);  // Reserved
     ushort materialCount <name="Material Count">;
     FSkip(6);  // Reserved
-    VEC4F  BoundingBox   <name="Bounding Box", comment="XYZ: Sphere | W: Radius">;
+    VEC4F  boundingBox   <name="Bounding Box", comment="XYZ: Sphere | W: Radius">;
     ushort runtimeHeapPointerTableOffset <name="X360 Runtime Heap Pointer Table Offset">;
     FSkip(8);  // Reserved
     ushort Unknown <format=hex>;

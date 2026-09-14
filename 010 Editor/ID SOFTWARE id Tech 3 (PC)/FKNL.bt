@@ -29,7 +29,7 @@ typedef struct {
     uint fileSizeCompressed   <name="File Size (Compressed)">;
     uint fileSizeUncompressed <name="File Size (Uncompressed)">;
 
-    local uint32 actualSize <hidden=true> = (fileSizeCompressed == 0) ? fileSizeUncompressed : fileSizeCompressed;
+    local uint actualSize <hidden=true> = (fileSizeCompressed == 0) ? fileSizeUncompressed : fileSizeCompressed;
     if (actualSize > 0 && fileOffset > 0 && fileOffset < FileSize()) {
         local uint64 currentPositionFileData <hidden=true> = FTell();
         FSeek(fileOffset);

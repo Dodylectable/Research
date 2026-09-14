@@ -270,7 +270,7 @@ struct {
     //----- Bone definitions -----
     if (Header.boneDefinitionsOffset != 0 && Header.boneCount > 0) {
         FSeek(Header.boneDefinitionsOffset);
-        BONE_DEFINITION BoneDefinitions[Header.boneCount] <name="Bone Defintions", optimize=false>;
+        BONE_DEFINITION BoneDefinitions[Header.boneCount] <name="Bone Definitions", optimize=false>;
     }
 
     //----- Bind poses (SVQ) -----

@@ -29,7 +29,7 @@ typedef struct { uint Value; } int24 <size=3, read=ReadInt24>;
 string ReadInt24(int24 &V) {
     local uint Low    = ReadUShort(startof(V));
     local uint High   = ReadUByte(startof(V) + 2);
-    local int  Result = (High << 16) | Low;
+    local  int Result = (High << 16) | Low;
 
     // Check the 24th bit (0x800000) for the sign.
     if (Result & 0x800000) { Result |= 0xFF000000; } // Sign extend to fill the 32-bit space.
@@ -55,7 +55,7 @@ typedef struct { int64 Value; } int48 <size=6, read=ReadInt48>;
 string ReadInt48(int48 &V) {
     local uint64 Low    = ReadUInt(startof(V));
     local uint64 High   = ReadUShort(startof(V) + 4);
-    local int64  Result = (High << 32) | Low;
+    local  int64 Result = (High << 32) | Low;
     
     // Check the 48th bit (0x800000000000) for the sign.
     if (Result & 0x800000000000L) { Result |= 0xFFFF000000000000L; } // Sign extend to fill the 64-bit space.

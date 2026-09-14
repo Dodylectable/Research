@@ -47,15 +47,22 @@ local int   currentMorph          <hidden=true> = 0; // Working index while emit
 local int64 morphDataOffset[256]  <hidden=true>;     // Per-morph absolute delta offset
 local int   morphVertexCount[256] <hidden=true>;
 
+typedef struct {
+    int X : 10;
+    int Y : 10;
+    int Z : 10;
+    int W : 2;
+} XBOX_DEC3N <read=Str("(X: %.3f | Y: %.3f | Z: %.3f)", this.X/511.0, this.Y/511.0, this.Z/511.0)>;
+
 //------------------------------------------------------------------
 
 // One sparse morph delta (16 bytes): position delta, vertex index, packed normal.
 typedef struct {
-    VEC3SS positionDelta <name="Position Delta", comment="Dequantize using the descriptor's min/max bounds">;
-    ushort vertexIndex   <name="Vertex Index",   comment="Index into the mesh vertex buffer">;
-    uint   normalDelta   <name="Normal Delta",   comment="Packed 10-10-10-2", format=hex>;
+    VEC3SS     positionDelta <name="Position Delta", comment="Dequantize using the descriptor's min/max bounds">;
+    ushort     vertexIndex   <name="Vertex Index",   comment="Index into the mesh vertex buffer">;
+    XBOX_DEC3N normalDelta   <name="Normal Delta",   comment="Packed 10-10-10-2", format=hex>;
     FSkip(4); // Reserved
-} MorphDelta <read=Str("Vertex %u | Delta (%d, %d, %d)", this.vertexIndex, this.positionDelta.X, this.positionDelta.Y, this.positionDelta.Z)>;
+} MORPH_DELTA <read=Str("Vertex %u | P Delta (%d, %d, %d) | N Delta (%d, %d, %d)", this.vertexIndex, this.positionDelta.X, this.positionDelta.Y, this.positionDelta.Z, this.normalDelta.X, this.normalDelta.Y, this.normalDelta.Z)>;
 
 // Morph descriptor (48 bytes): hash, vertex count, delta AABB, epsilon, data offset.
 typedef struct {
@@ -70,63 +77,63 @@ typedef struct {
     morphDataOffset[currentMorph]  = dataOffset;
     morphVertexCount[currentMorph] = vertexCount;
     currentMorph++;
-} MorphDescriptor <read=Str("Hash: 0x%08X | %u Vertices at %u", this.nameHash, this.vertexCount, this.dataOffset)>;
+} MORPH_DESCRIPTOR <read=Str("Hash: 0x%08X | %u Vertices at %u", this.nameHash, this.vertexCount, this.dataOffset)>;
 
-// The sparse delta block is emitted per-morph in MorphSet below (seek-driven).
+// The sparse delta block is emitted per-morph in MORPH_SET below (seek-driven).
 
 // One morph set: descriptor table followed by all its delta blocks.
 typedef struct {
-    MorphDescriptor descriptors[morphCount] <name="Descriptors", optimize=false>;
+    MORPH_DESCRIPTOR descriptors[morphCount] <name="Descriptors", optimize=false>;
 
     // Emit each delta block (seek-driven; located by absolute offsets).
     for (i = 0; i < morphCount; i++) {
         FSeek(morphDataOffset[i]);
-        MorphDelta deltas[morphVertexCount[i]] <name="Morph Deltas", optimize=false>;
+        MORPH_DELTA deltas[morphVertexCount[i]] <name="Morph Deltas", optimize=false>;
     }
-} MorphSet <name="Morph Set">;
+} MORPH_SET <name="Morph Set">;
 
 //------------------------------------------------------------------
 
 typedef struct {
-    uint Magic                <format=hex>;
-    uint Version;
-    uint morphCount           <name="Morph Count", comment="Morphs per set">;
-    uint Unknown2             <format=hex>;
-    uint Unknown3             <format=hex>;
-    uint morphCount_Secondary <name="Morph Count (Secondary)", comment="Matches Morph Count">;
-    uint setCount             <name="Morph Set Count",         comment="Morph sets / mesh LODs">;
-    uint tableOffset          <name="Descriptor Table Offset", comment="Where the first morph set starts (0x30)">;
-    uint set1Offset           <name="Set 1 Offset",            comment="Where the secondary morph set starts, Absolute">;
-    uint indexOffset          <name="Index Table Offset",      comment="Where the vertex index table starts, Absolute">;
-    ushort modelVertexCount   <name="Model Vertex Count",      comment="Corresponds to the first LOD">;
-    ubyte Unknown4[6];
-} MorphHeader <read=Str("0x%08X | %u Morphs | %u Sets", this.Magic, this.morphCount, this.setCount)>;
+    uint   Magic                <format=hex>;
+    uint   Version;
+    uint   morphCount           <name="Morph Count", comment="Morphs per set">;
+    uint   Unknown2             <format=hex>;
+    uint   Unknown3             <format=hex>;
+    uint   morphCount_Secondary <name="Morph Count (Secondary)", comment="Matches Morph Count">;
+    uint   setCount             <name="Morph Set Count",         comment="Morph sets / mesh LODs">;
+    uint   tableOffset          <name="Descriptor Table Offset", comment="Where the first morph set starts (0x30)">;
+    uint   set1Offset           <name="Set 1 Offset",            comment="Where the secondary morph set starts, Absolute">;
+    uint   indexOffset          <name="Index Table Offset",      comment="Where the vertex index table starts, Absolute">;
+    ushort modelVertexCount     <name="Model Vertex Count",      comment="Corresponds to the first LOD">;
+    FSkip(6); // Reserved
+} MORPH_HEADER <read=Str("0x%08X | %u Morphs | %u Sets", this.Magic, this.morphCount, this.setCount)>;
 
 //------------------------------------------------------------------
 
 struct {
-    MorphHeader header <name="Header">;
-    morphCount       = header.morphCount;
-    morphSetCount    = header.setCount;
-    indexTableOffset = header.indexOffset;
+    MORPH_HEADER Header;
+    morphCount       = Header.morphCount;
+    morphSetCount    = Header.setCount;
+    indexTableOffset = Header.indexOffset;
 
     //--- Morph set 0 for the first LOD starts right after the header at tableOffset
-    FSeek(header.tableOffset);
+    FSeek(Header.tableOffset);
     currentMorph = 0;
-    MorphSet Set0 <name="Morph Set 0 (LOD0)">;
+    MORPH_SET Set0 <name="Morph Set 0 (LOD0)">;
 
     //--- Morph set 1 for the second LOD if present
-    if (header.setCount > 1 && header.set1Offset > 0 && header.set1Offset < FileSize()) {
-        FSeek(header.set1Offset);
+    if (Header.setCount > 1 && Header.set1Offset > 0 && Header.set1Offset < FileSize()) {
+        FSeek(Header.set1Offset);
         currentMorph = 0;
-        MorphSet Set1 <name="Morph Set 1 (LOD1)">;
+        MORPH_SET Set1 <name="Morph Set 1 (LOD1)">;
     }
 
     //--- Trailing vertex index table (affected mesh vertices)
-    if (header.indexOffset > 0 && header.indexOffset < FileSize()) {
-        FSeek(header.indexOffset);
-        local int indexCount <hidden=true> = (FileSize() - header.indexOffset) / 4;
-        uint vertexIndexTable[indexCount] <name="Vertex Index Table", comment="Mesh vertex indices touched by morphs", bgcolor=0xCC99FF>;
+    if (Header.indexOffset > 0 && Header.indexOffset < FileSize()) {
+        FSeek(Header.indexOffset);
+        local int indexCount <hidden=true> = (FileSize() - Header.indexOffset) / 4;
+        uint vertexIndexTable[indexCount] <name="Vertex Index Table", comment="Mesh vertex indices touched by morphs">;
     }
 } MORPH <name="Volition Saints Row .MORPH_XBOX2 Facial Morph Targets">;
 

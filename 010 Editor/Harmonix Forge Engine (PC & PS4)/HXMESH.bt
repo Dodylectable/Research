@@ -35,44 +35,43 @@ typedef enum <uint> {
 //---------------------------------------------------------------------
 
 typedef struct {
-    char Magic[8];
+    char       Magic[8];
     ENDIANNESS Endianness;
     if (Endianness == BIG) BigEndian(); else LittleEndian();
-    uint Version <comment="RBVR PC and RB4 PS4 are v15">;
+    uint       Version    <comment="RBVR PC and RB4 PS4 are v15">;
     VertexType vertexType <name="Vertex Data Type", comment="This determines what type of vertex data this model carries">;
 
     uint VertexCount <name="Vertex Count">;
     uint FaceCount   <name="Face Count">;
 
-    if (Version >= 12) byte V12Bools[2] <name="Version 12 Booleans">;
-    if (Version >= 13) byte V13Bools[2] <name="Version 13 Booleans">;
-    if (Version > 3)   byte keepMeshData; // bool
+    if (Version >= 12) byte V12Bools[2]  <name="Version 12 Booleans">;
+    if (Version >= 13) byte V13Bools[2]  <name="Version 13 Booleans">;
+    if (Version > 3)   byte keepMeshData <comment="bool">;
 
     uint vertexUsageFlags <name="Vertex Data Usage Flags">;
     uint faceUsageFlags   <name="Face Data Usage Flags">;
-    if (Version > 10) uint flagOfSorts;
+    if (Version > 10) uint flagOfSorts <name="Flag of Sorts", format=hex>;
 
-    VEC4F BoundingBox; // Unsure of the directions
-} Header <name="Header", read=Str("Version %d | Vertex Data Type: %s | %d Vertices | %d Faces", this.Version, EnumToString(this.vertexType), this.VertexCount, this.FaceCount)>;
+    VEC4F boundingBox <name="Bounding Box">; // Unsure of the directions
+} Header <name="Header", read=Str("Version %u | Vertex Data Type: %s | %u Vertices | %u Faces", this.Version, EnumToString(this.vertexType), this.VertexCount, this.FaceCount)>;
 
 typedef struct { // Base vertex entry without ColorTex or UnskinnedCompressed is 52 bytes long
-    VEC3F Positions;
-    VEC3SS Normals    <comment="Signed">;
+    VEC3F  Position;
+    VEC3SS Normal     <comment="Signed">;
     FSkip(2); // Alignment padding
-    VEC3SS Tangents   <comment="Signed">;
+    VEC3SS Tangent    <comment="Signed">;
     FSkip(2); // Alignment padding
-    VEC3SS Bitangents <comment="Signed, TBN is Left-Handed: (T x B).N = -1">;
+    VEC3SS Bitangent  <comment="Signed, TBN is Left-Handed: (T x B).N = -1">;
     FSkip(2); // Alignment padding
-    VEC4HF VertexColor <name="Vertex Color", comment="RGBA Format">;
+    VEC4HF vertexColor <name="Vertex Color", comment="RGBA Format">;
     VEC2HF UV1;
     VEC2HF UV2;
 
     if (header.vertexType == UNSKINNED_COMPRESSED || header.vertexType == SKINNED_COMPRESSED) {
-        VEC4US BoneWeights <name="Bone Weights">;
-        VEC4UB BoneIndices <name="Bone Indices">;
+        VEC4US boneWeights <name="Bone Weights">;
+        VEC4UB boneIndices <name="Bone Indices">;
     }
-
-    if (header.vertexType == COLOR_TEX) byte unkColorTex[28];
+    if (header.vertexType == COLOR_TEX) byte unknownColorTexData[28];
 } Vertex;
 
 //---------------------------------------------------------------------

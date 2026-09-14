@@ -1,92 +1,172 @@
-//--------------------------------------------------------------------------------------
+//---------------------------------------------------------------------------------------
 //--- 010 Editor Binary Template
 //
 //      File: PerfectDarkXBLA_Archive.bt
 //   Authors: Dodylectable, neptuwunium, tjoener, KholdFuzion
-//   Version: 1.0
+//   Version: 3.0
 //   Purpose: Reverse engineering 4J Studios' remaster of Perfect Dark's archive formats
-//  Category: Models
-// File Mask: "PackedSegFile" & "Textures.raw"
-//  ID Bytes: 
-//   History: 
-//--------------------------------------------------------------------------------------
+//  Category: Archives / Images/Textures
+// File Mask: "PackedSegFile" | "Textures.raw"
+//  ID Bytes:
+//   History:
+//---------------------------------------------------------------------------------------
 
-// The X360 textures line up exactly with the N64 counterparts up until the 3502th texture, After that the rest is new additions. (2245 textures)
-// The archives are compressed in LZX algorithm.
+// Asset payloads are compressed with XMemCompress (LZX, 32KB window).
+
+// The X360 textures line up exactly with the N64 counterparts up until the 3502nd texture, After that the rest is new additions. (2245 textures)
+// Texture surfaces are stored in the Xenos tiled layout: 32x32-BLOCK macro tiles laid out row-major cross a pitch aligned up to a multiple of 32 blocks.
+// For DXT that's 128 texels then for uncompressed formats that's 32 texels, Both dimensions are padded:
+//     alignedWidthInBlocks  = align(ceil(width  / blockEdge), 32) // == Pitch * 32
+//     alignedHeightInBlocks = align(ceil(height / blockEdge), 32)
+//     storedBytes           = alignedWidth * alignedHeight * bytesPerBlock
+// Example: 340x512 DXT1 -> 85x128 blocks -> stored as 96x128 -> 98304 bytes and not 87040.
+// This padding plus the tile swizzle is the entire cause of the striping seen when a surface is read as if it were linear.
+
+// TexSegment2 structure is identified as the X360's D3DTexture, The trailing 24 bytes are a GPUTEXTURE_FETCH_CONSTANT which supplies:
+// The format, endianness, the tiled flag, the surface pitch and the real dimensions.
+
+BigEndian();
 
 // Switch between Seg and Tex to parse accordingly!
 const string Type <hidden=true> = "Seg";
 
+//----------------------------------
+// GPU Related Enumerations (Xenos)
+//----------------------------------
+
 typedef enum <uint> {
-    DXT1 = 82,
-    DXT3 = 83,
-    DXT5 = 84,
-    ARGB = 134
-} TEXTURE_FORMAT;
+    GPUTEXTUREFORMAT_8       = 2,
+    GPUTEXTUREFORMAT_1_5_5_5 = 3,
+    GPUTEXTUREFORMAT_5_6_5   = 4,
+    GPUTEXTUREFORMAT_8_8_8_8 = 6,
+    GPUTEXTUREFORMAT_8_8     = 10,
+    GPUTEXTUREFORMAT_4_4_4_4 = 15,
+    GPUTEXTUREFORMAT_DXT1    = 18,
+    GPUTEXTUREFORMAT_DXT2_3  = 19,
+    GPUTEXTUREFORMAT_DXT4_5  = 20
+} GPUTEXTUREFORMAT;
 
-//--------------------------------------------------------------------------------------
+// GPUENDIAN: 0: None | 1 = 8in16 | 2 = 8in32 | 3 = 16in32
+// The archive only ever uses 8in16 (All DXT variants fetched as 16-bit words) and 8in32 (8_8_8_8).
+// This is why the old version of the plugin's hardcoded swap widths happened to work.
 
-BigEndian();
-uint fileCount <name="File Count">;
+string FormatName(uint dataFormat) {
+    switch (dataFormat) {
+        case  2: return "8";
+        case  3: return "1_5_5_5";
+        case  4: return "5_6_5";
+        case  6: return "8_8_8_8";
+        case 10: return "8_8";
+        case 15: return "4_4_4_4";
+        case 18: return "DXT1";
+        case 19: return "DXT3";
+        case 20: return "DXT5";
+        default: return "UNKNOWN";
+    }
+}
 
-if (Type == "Seg") {
-    struct Segment {
-        uint fileOffset           <name="File Offset",              comment="Absolute">;
-        uint fileSizeCompressed   <name="File Size (Compressed)",   comment="LZX">;
-        uint fileSizeUncompressed <name="File Size (Uncompressed)", comment="0 = Uncompressed">;
-        int  fileParentID         <name="File Parent ID",           comment="It will refer to another asset if there is by the order of file listing, Otherwise it'll be -1 which is none">;
-    };
-    Segment Segments[fileCount] <read=Str("File Offset: %u | File Size (Compressed): %u | File Size Uncompressed: %u | File Parent ID: %d",
-                                          this.fileOffset, this.fileSizeCompressed, this.fileSizeUncompressed, this.fileParentID), optimize=false>;
-};
+string ReadCorrectFormatName(uint &Value) { return FormatName(Value & 0x3F); }
 
-//--------------------------------------------------------------------------------------
+string EndianName(uint E) {
+    switch (E) {
+        case  0: return "None";
+        case  1: return "8in16";
+        case  2: return "8in32";
+        case  3: return "16in32";
+        default: return "?";
+    }
+}
 
-if (Type == "Tex") {
-    struct TexSegment {
-        uint fileOffset      <name="File Offset", comment="Relative (Starts right after the last entry in TexSegment2)">;
-        uint x360ImageWidth  <name="X360 Image Width">;
-        uint x360ImageHeight <name="X360 Image Height">;
-        uint n64ImageWidth   <name="N64 Image Width">;
-        uint n64ImageHeight  <name="N64 Image Height">;
-        uint fileSizeCompressed   <name="File Size (Compressed)",   comment="LZX">;
-        uint fileSizeUncompressed <name="File Size (Uncompressed)", comment="0 = Uncompressed">;
-        int fileParentID     <name="File Parent ID", comment="It will refer to another asset if there is by the order of file listing, Otherwise it'll be -1 which is none">;
-        int unkA             <comment="Either 1 or 0">;
-        int unkB             <comment="Always 50">;
-        int padB             <comment="Or flag">;
-        int padC             <comment="Or flag">;
-        int unkC;
-        };
+//---------------------------------------------------------------------------------------
 
-    struct TexSegment2 {
-        uint v1;
-        uint v2;
-        uint v3;
-        uint v4;
-        uint v5;
-        ushort v6a;
-        ushort v6b;
-        ushort v7a;
-        ushort v7b;
-        ushort v8a;
-        ushort v8b;
-        TEXTURE_FORMAT v9;
-        uint v10;
-        uint v11;
-        uint v12;
-        uint v13;
-        };
-        
-    // First 7 variables are constant
-    // 3 / 1, FFs are all consistent
-    // If F is 82 then H and I will be 3344, 512
-    // If it's 134 then 3092, 320
-    // J isn't a constant
+typedef struct {
+    uint fileOffset           <name="File Offset",              comment="Absolute">;
+    uint fileSizeUncompressed <name="File Size (Compressed)">;
+    uint fileSizeCompressed   <name="File Size (Uncompressed)", comment="LZX, 0 = Uncompressed">;
+    int  fileParentID         <name="File Parent ID",           comment="It'll refer to another asset if there is by the order of file listing, Otherwise it'll be -1 which is none">;
 
-    TexSegment Segments[fileCount]   <read=Str("File Offset: %u | File Size (Compressed): %u | File Size (Uncompressed): %u | Image Dimensions: %ux%u | File Parent ID: %d",
-                                               this.fileOffset, this.fileSizeUncompressed, this.fileSizeUncompressed, this.x360ImageWidth, this.x360ImageHeight, this.fileParentID), optimize=false>;
-    TexSegment2 Segments2[fileCount] <read=Str("Format: %s", EnumToString(this.v9))>;
-};
+    local uint actualSize <hidden=true> = (fileSizeCompressed == 0) ? fileSizeUncompressed : fileSizeCompressed;
+    if (actualSize > 0 && fileOffset > 0 && fileOffset < FileSize()) {
+        local uint64 currentPosition <hidden=true> = FTell();
+        FSeek(fileOffset);
+        byte fileData[actualSize] <name="File Data">;
+        FSeek(currentPosition);
+    }
+} PDXBLA_ARCHIVE_SEGMENT <read=Str("File Offset: %u | File Size (Compressed): %u | File Size Uncompressed: %u | File Parent ID: %d",
+                                   this.fileOffset, this.fileSizeCompressed, this.fileSizeUncompressed, this.fileParentID), optimize=false>;;
 
-//--------------------------------------------------------------------------------------
+//---------------------------------------------------------------------------------------
+
+typedef struct {
+    uint fileOffset           <name="File Offset",              comment="Relative (Starts right after the last entry in TexSegment2)">;
+    uint x360ImageWidth       <name="X360 Image Width">;
+    uint x360ImageHeight      <name="X360 Image Height">;
+    uint n64ImageWidth        <name="N64 Image Width">;
+    uint n64ImageHeight       <name="N64 Image Height">;
+    uint fileSizeUncompressed <name="File Size (Compressed)">;
+    uint fileSizeCompressed   <name="File Size (Uncompressed)", comment="LZX, 0 = Uncompressed">;
+    int  fileParentID         <name="File Parent ID",           comment="It'll refer to another asset if there is by the order of file listing, Otherwise it'll be -1 which is none">;
+    int  unknownA             <name="Unknown A", comment="Either 1 or 0", format=hex>;
+    int  Constant             <comment="Always 50",                       format=hex>;
+    int  unknownB             <name="Unknown B", comment="Refers either to -1 or other image entries? (Which are consistently cubemaps?)", format=hex>;
+    int  Reserved;
+    int  unknownC             <name="Unknown C", comment="Either 1 or 0", format=hex>;
+} PDXBLA_ARCHIVE_SEGMENT_TEXTURE_A <read=Str("File Offset: %u | File Size (Compressed): %u | File Size (Uncompressed): %u | Image Dimensions: %ux%u | File Parent ID: %d",
+                                             this.fileOffset, this.fileSizeUncompressed, this.fileSizeUncompressed, this.x360ImageWidth, this.x360ImageHeight, this.fileParentID), optimize=false>;
+
+//------------------------------------------------------------------------------------------------------------
+// Textures.raw's Secondary Table: Xbox 360 D3DTexture (0x34 bytes)
+//------------------------------------------------------------------------------------------------------------
+//   0x00: Common         - (Resource Type / Flags; Always 3 here)
+//   0x04: ReferenceCount - (Always 1)
+//   0x08: Fence
+//   0x0C: ReadFence
+//   0x10: Identifier
+//   0x14: BaseFlush      - (0xFFFF0000)
+//   0x18: MipFlush
+//   0x1C: GPUTEXTURE_FETCH_CONSTANT, 6 DWORDs:
+//     dword0: Type:2 | SignXYZW:8 | ClampXYZ:9 | SignedRepeat:1 | unused:3 | Pitch:9 | Tiled:1
+//     dword1: DataFormat:6 | Endian:2 | RequestSize:2 | Stacked:1 | ClampPolicy:1 | BaseAddress:20
+//     dword2: (2D) Width:13 | Height:13 | ...
+//     dword3: swizzle / filter state
+//     dword4: LOD bias, min/max mip level
+//     dword5: mip address, dimension, border
+//
+//   Pitch is expressed in units of 32 blocks so alignedWidthInBlocks = Pitch * 32.
+//   BaseAddress and the mip address are VRAM page indices patched at load time; They're meaningless on disk.
+//------------------------------------------------------------------------------------------------------------
+
+typedef struct {
+    uint Common             <name="Common",                comment="Always 3",        format=hex>;
+    uint referenceCount     <name="Reference Count",       comment="Always 1">;
+    uint Fence              <name="Fence",                 comment="Always 0",        format=hex>;
+    uint readFence          <name="Read Fence",            comment="Always 0",        format=hex>;
+    uint Identifier         <name="Identifier",            comment="Always 0",        format=hex>;
+    uint baseFlush          <name="Base Flush",            comment="Always FFFF0000", format=hex>;
+    uint mipFlush           <name="Mip Flush",             format=hex>;
+
+    // GPUTEXTURE_FETCH_CONSTANT
+    uint fetchControl       <name="Fetch: Control",        comment="Type: 2 | .... | Unused| Pitch: 9 (Bits 22-30) | Tiled: 1 (Bit 31)", format=hex>;
+    uint fetchFormat        <name="Fetch: Format",         comment="DataFormat: 6 | Endian: 2 | RequestSize: 2 | Stacked: 1 | ClampPolicy: 1 | BaseAddress: 20", format=hex, read=ReadCorrectFormatName>;
+    uint fetchSize          <name="Fetch: Size",           comment="Width-1 :13 | Height-1 :13", format=hex>;
+    uint fetchSwizzleFilter <name="Fetch: Swizzle/Filter", format=hex>;
+    uint fetchMipLevels     <name="Fetch: LOD/Mip Levels", format=hex>;
+    uint fetchMipAddress    <name="Fetch: Mip Address",    format=hex>;
+} PDXBLA_ARCHIVE_SEGMENT_TEXTURE_B <read=Str("%s | %s | %ux%u | Pitch: %u Blocks | Endian %s", FormatName(this.fetchFormat & 0x3F), (this.fetchControl >> 31) ? "TILED" : "Linear",
+                                            (this.fetchSize & 0x1FFF) + 1, ((this.fetchSize >> 13) & 0x1FFF) + 1,
+                                           ((this.fetchControl>> 22) & 0x1FF) * 32, EndianName((this.fetchFormat >> 6) & 3))>;
+
+//---------------------------------------------------------------------------------------
+
+struct {
+    uint fileCount <name="File Count">;
+    if (fileCount > 0) {
+        if (Type == "Seg") { PDXBLA_ARCHIVE_SEGMENT fileSegments[fileCount] <name="Entries">; }
+        else {
+            PDXBLA_ARCHIVE_SEGMENT_TEXTURE_A textureSegmentPrimary[fileCount]   <name="Texture Entries (Primary)">;
+            PDXBLA_ARCHIVE_SEGMENT_TEXTURE_B textureSegmentSecondary[fileCount] <name="Texture Entries (Secondary)">;
+        }
+    }
+} PDXBLA_ARCHIVE <name="Perfect Dark XBLA Archive">;
+
+//---------------------------------------------------------------------------------------

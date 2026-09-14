@@ -21,82 +21,80 @@ local uint maxParent <hidden=true> = 0;
 
 //-------------------------------------------------------------------------------
 
+// These are the world-space transforms for each bone, Inverse bind-pose matrices expressed in world space relative to the rig's root.
+
 typedef struct {
     VEC4F Quaternions;
-    VEC3F Scale, Transformations;
-    VEC3F Unknown <comment="Always 1.0">;
-} BoneTransform;
+    VEC3F Scale, Transformations, Unknown <comment="Always 1.0">;
+} SKEL_BONE_TRANSFORM;
 
-typedef struct { VEC4F Row1 <name="Row 1">, Row2 <name="Row 2">, Row3 <name="Row 3">; } Matrices;
-// These are the world-space transforms for each bone, Inverse bind-pose matrices expressed in world space relative to the rig's root.
+typedef struct { VEC4F Row1 <name="Row 1">, Row2 <name="Row 2">, Row3 <name="Row 3">; } SKEL_MATRICES;
 
 //-------------------------------------------------------------------------------
 
 typedef struct {
-    uint Version;
+    uint   Version;
     String sourceFilePath <name="Source File Path">;
-    uint floatSize <name="Float Size", comment="Always 4, likely sizeof(float) - Also used as a stride/version marker.">;
-    uint boneCount <name="Bone Count", comment="Number of bones defined in this file (may be a subset of the full rig)">;
+    uint   floatSize      <name="Float Size", comment="Always 4 (likely sizeof(float)) - Also used as a stride/version marker.">;
+    uint   boneCount      <name="Bone Count", comment="Number of bones defined in this file (may be a subset of the full rig)">;
     FSkip(8); // Reserved
-} Header <name="Header", read=Str("Source Asset: %s | %u Bones", this.sourceFilePath.ActualString, this.boneCount)>;
+} SKEL_HEADER <read=Str("Source Asset: %s | %u Bones", this.sourceFilePath.ActualString, this.boneCount)>;
 
 // PARENT INDEX ARRAY: One entry per bone in this file. Each value is the index of that bone's PARENT in the full shared character skeleton
 // And not this file's local bone list. Values can exceed boneCount because they reference the broader rig.
 
-typedef struct { uint parentIndex[header.boneCount] <comment="Parent bone index in the full character skeleton">; } ParentIndexArray;
+typedef struct { uint parentIndex[Header.boneCount] <name="Parent Index", comment="Parent bone index in the full character skeleton">; } SKEL_PARENT_INDEX_ARRAY <name="Parent Indices">;
 
 // BONE MAPPING
-// Two logical arrays stored back-to-back (no separator):
-//
-//   Bone Index [X entries]:
+// Two logical arrays stored back-to-back (No separator):
+//   Bone Index [X Entries]:
 //     For each local bone (i), the index of bone (i) in the full character skeleton's bone list, Values may be large.
-//
-//   DFS Evaluation Order [boneCount+1 entries]:
+//   DFS Evaluation Order [boneCount+1 Entries]:
 //     DFS (depth-first) evaluation order for this file's local bone subset, Values are from 0 to total bone count.
 //
 // Combine all of that and they give the engine the information it needs to look up this asset's bones inside the full animated skeleton and evaluate them in dependency order.
 
 typedef struct {
-    // First X entries = full skeleton indices
-    uint boneIndex[header.boneCount] <name="Bone Index", comment="Index of each local bone inside the full character skeleton bone list">;
-    // Next boneCount+1 entries = DFS evaluation order
-    uint evaluationOrder[header.boneCount + 1] <name="DFS Evaluation Order", comment="DFS evaluation order for local bones (0..boneCount)">;
-} BoneMapping;
+    // First X Entries = Full skeleton indices
+    uint boneIndex[Header.boneCount]           <name="Bone Index",           comment="Index of each local bone inside the full character skeleton bone list">;
+    // Next boneCount+1 Entries = DFS Evaluation Order
+    uint evaluationOrder[Header.boneCount + 1] <name="DFS Evaluation Order", comment="DFS evaluation order for local bones (0..boneCount)">;
+} SKEL_BONE_MAPPING;
 
-typedef struct { BoneTransform XForm[header.boneCount] <optimize=false>; } LocalTransformArray;
-
-typedef struct {
-    uint matrixCount <name="Bone Matrix Count", comment="Always equals boneCount">;
-    Matrices Matrix[matrixCount] <optimize=false>;
-} WorldMatrixArray;
+typedef struct { SKEL_BONE_TRANSFORM XForm[Header.boneCount] <optimize=false>; } SKEL_LOCAL_TRANSFORM_ARRAY <name="Local Transforms">;
 
 typedef struct {
-    uint nameCount <name="Bone Name Count", comment="Always equals boneCount">;
+    uint          matrixCount         <name="Bone Matrix Count", comment="Always equals boneCount">;
+    SKEL_MATRICES Matrix[matrixCount] <optimize=false>;
+} SKEL_WORLD_MATRIX_ARRAY <name="World Matrices">;
+
+typedef struct {
+    uint   nameCount       <name="Bone Name Count", comment="Always equals boneCount">;
     String Name[nameCount] <name="Bone Name", optimize=false>;
-} BoneNameArray;
+} SKEL_BONE_NAME_ARRAY <name="Bone Names">;
 
 typedef struct {
-    VEC4F identityQuat1 <name="Identity Quaternion 1">;
-    VEC4F identityQuat2 <name="Identity Quaternion 2">;
-    VEC4F identityQuat3 <name="Identity Quaternion 3">;
-    VEC4F identityQuat4 <name="Identity Quaternion 4">;
-    VEC3F worldUpVector <name="World Up Vector", comment="Y-Up World">;
-    VEC3F worldForwardVector <name="World Forward Vector", comment="Negative-X Forward (≈)">;
-} Footer <name="Footer">;
+    VEC4F identityQuaternion1 <name="Identity Quaternion 1">;
+    VEC4F identityQuaternion2 <name="Identity Quaternion 2">;
+    VEC4F identityQuaternion3 <name="Identity Quaternion 3">;
+    VEC4F identityQuaternion4 <name="Identity Quaternion 4">;
+    VEC3F worldUpVector       <name="World Up Vector",      comment="Y-Up World">;
+    VEC3F worldForwardVector  <name="World Forward Vector", comment="Negative-X Forward (Approximately)">;
+} SKEL_FOOTER;
 
 //-------------------------------------------------------------------------------
 
 struct {
-    Header header;
-    ParentIndexArray parentIndices <name="Parent Indices">;
-    for (i = 0; i < header.boneCount; i++) {
+    SKEL_HEADER Header;
+    SKEL_PARENT_INDEX_ARRAY parentIndices;
+    for (i = 0; i < Header.boneCount; i++) {
         if (parentIndices.parentIndex[i] > maxParent) maxParent = parentIndices.parentIndex[i];
     }
-    BoneMapping boneMapping <name="Bone Mapping">;
-    LocalTransformArray localTransforms <name="Local Transforms">;
-    WorldMatrixArray worldMatrices <name="World Matrices">;
-    BoneNameArray boneNames <name="Bone Names">;
-    Footer footer;
+    SKEL_BONE_MAPPING boneMapping <name="Bone Mapping">;
+    SKEL_LOCAL_TRANSFORM_ARRAY localTransforms;
+    SKEL_WORLD_MATRIX_ARRAY worldMatrices;
+    SKEL_BONE_NAME_ARRAY boneNames;
+    SKEL_FOOTER Footer;
 } SKEL <name="Harmonix Forge Engine Skeleton File">;
 
 //-------------------------------------------------------------------------------
