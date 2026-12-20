@@ -3,55 +3,95 @@
 //
 //      File: MSH.bt
 //   Authors: Dodylectable
-//   Version: 1.0
+//   Version: 2.0
 //   Purpose: Reverse engineering Tomb Raider: Angel of Darkness Remastered's static models
 //  Category: Models
 // File Mask: *.MSH
-//  ID Bytes: 
-//   History: 
+//  ID Bytes: 04 00 00 00
+//   History:
 //------------------------------------------------------------------------------------------
+
+// A .MSH file is a raw SYS_D3D_ROOM blob (Version 4) which is the same layout the GMX uses for room geometry and it's loaded by the following:
+//   - Static Meshes: DATA\MESHES\<tagMESH_HEADER.ShapeHash as %u>.MSH only when the GMX (SD) mesh has vertices.
+//     A few are swapped for hardcoded variants: (3047996336K, 428508877K, 2726809821K, 59307646A, 3042396287K)
+//   - Rooms: DATA\MESHES\<tagMAP_ROOM.BindHash as %u>.MSH, only for ~20 bind hashes hardcoded per level.
+
+// Material Alignment:
+//   The zone material pool (sysD3DRoom_Create)   = The GMX's nmaterials_reg materials followed by 104 synthetic ones.
+//   Synthetic material k uses textures [D, S, N] = WEAPONS.MAP entries 3k, 3k+1, 3k+2 (312 = 104 x 3).
+//   - Static Mesh:  final = nmaterials_reg + materialID -> Always >= 0 in shipped files -> WEAPONS.MAP triple k.
+//   - Room Mesh  :  materialID >= 0 -> Same as above; materialID < 0 -> Original zone material -materialID (GMX).
+//   So a static .MSH can only use 104 texture sets and they're named in AREA\WEAPONS.MAP. materialID >= 104 reads past the pool (no bounds check).
+//   Renaming a WEAPONS.MAP triple changes it for every mesh/pickup that uses that k.
+//   Synthetic flags: default 0x1002D; k = 16,23,24,32 -> 0x10005 diffuse only; 25 -> 0x5 diffuse only; 81 -> 0x7 diffuse only; 19,22,51,52,56,61,67,75,96 -> 0x2D; 76,88,89,98 -> 0x0F; 77 -> 0x0E.
+
+// VERTEX COLOR: For static meshes the engine overwrites every color with 1.5x the average color of the SD GMX mesh so the file's colors only matter for room meshes.
 
 LittleEndian();
 #include "../Common.bt"
 
-typedef struct {
-    uint   fileSize    <name="File Size">;
-    uint64 Version;
-    uint64 vertexCount <name="Vertex Count">;
-    uint64 faceCount   <name="Face Count">;
-    uint64 meshCount   <name="Mesh Count">;
-    FSkip(16); // Offset | Pointer storage area for the engine
-} MSH_HEADER <read=Str("%u Meshes | %u Vertices | %u Faces | File Size: %u bytes",
-                       this.meshCount, this.vertexCount, this.faceCount / 3, this.fileSize)>;
+//------------------------------------------------------------------------------------------
+
+typedef enum <ubyte> {
+    DRAWPT_POINTLIST     = 0x1,
+    DRAWPT_LINELIST      = 0x2,
+    DRAWPT_LINESTRIP     = 0x3,
+    DRAWPT_TRIANGLELIST  = 0x4, // Every shipped .MSH file uses this one
+    DRAWPT_TRIANGLESTRIP = 0x5,
+    DRAWPT_TRIANGLEFAN   = 0x6,
+} DRAW_PRIMITIVETYPE;
+
+//------------------------------------------------------------------------------------------
 
 typedef struct {
-    VEC3F Positions;
-    VEC2F UV1;
-    VEC2F UV2;
-    VEC4UB Normals;
-    VEC4UB Tangents;
-    VEC4UB PackedData <comment="No idea what this is but it's not Vertex Color">;
+    uint fileSize                  <name="File Size">;
+    uint Version;
+    uint materialFlags             <name="Material Flags",       comment="Runtime; Recomputed by Room_CalcMaterialFlags", format=hex>;
+    uint vertexCount               <name="Vertex Count">;
+    uint vertexData_RuntimePointer <name="Vertices Pointer",     comment="Runtime", format=hex>;
+    uint indexCount                <name="Index Count">;
+    uint indexData_RuntimePointer  <name="Indices Pointer",      comment="Runtime", format=hex>;
+    uint runCount                  <name="Run Count">;
+    uint runData_RuntimePointer    <name="Runs Pointer",         comment="Runtime",               format=hex>;
+    uint vertexBuffer_Runtime      <name="Vertex Buffer",        comment="Runtime (pvector_pVB)", format=hex>;
+    uint indexBuffer_Runtime       <name="Index Buffer",         comment="Runtime (pvector_pIB)", format=hex>;
+    uint vertexData_RuntimeOffset  <name="Vertex Buffer Offset", comment="Runtime">;
+    uint faceData_RuntimeOffset    <name="Index Buffer Offset",  comment="Runtime">;
+} MSH_HEADER <read=Str("%u Runs | %u Vertices | %u Triangles | File Size: %u bytes",
+                       this.runCount, this.vertexCount, this.indexCount / 3, this.fileSize)>;
+
+typedef struct {
+    VEC3F     Position;
+    VEC2F     UV1         <comment="Diffuse / Specular / Normal UVs">;
+    VEC2F     UV2         <comment="Lightmap UVs (Only used by original GMX room materials)">;
+    VEC3UBN   Normal      <comment="(b - 128) / 127">;
+    VEC3UBN   Tangent     <comment="(b - 128) / 127, U Axis">;
+    VEC3UBN   Bitangent   <comment="(b - 128) / 127, V Axis">;
+    COLOR_RGB Color       <comment="Overwritten at load for static meshes">;
 } MSH_VERTEX;
 
 typedef struct {
-    uint   Index;
-    uint   materialFaceStart   <name="Material Face Start">;
-    uint   materialFaceEnd     <name="Material Face End">;
-    uint64 Unknown             <format=hex>;
-    uint   materialVertexStart <name="Material Vertex Start">;
-    uint   materialVertexEnd   <name="Material Vertex Start">;
-    uint   textureCount        <name="Texture Start">; // Maybe?
-    VEC4F  boundingBoxMin      <name="Mesh Bounding Box Minimum">;
-    VEC4F  boundingBoxMax      <name="Mesh Bounding Box Maximum">;
-} MSH_MATERIAL;
+    uint  primitiveCount             <name="Primitive Count",      comment="Always 1; Draw calls use Index Count">;
+    uint  indexCount                 <name="Index Count">;
+    uint  indexStart                 <name="Index Start">;
+    int   materialID                 <name="Material Index",       comment="See Material Alignment in the header comment">;
+    int   bumpTextureID              <name="Bump Texture Index",   comment="Always 0; Unused for rooms/meshes">;
+    uint  vertexIndexMinimum         <name="Minimum Vertex Index">;
+    uint  vertexIndexMaximum         <name="Maximum Vertex Index">;
+    DRAW_PRIMITIVETYPE primitiveType <name="Primitive Type">;
+    ubyte Clipped                    <name="Clipped",              comment="Runtime", format=hex>;
+    ushort runID                     <name="Run ID",               comment="Runtime">;
+    VEC4F boundingBoxMinimum         <name="Bounding Box Minimum", comment="Mesh Space; mapInitRoomRuns adds the instance position">;
+    VEC4F boundingBoxMaximum         <name="Bounding Box Maximum">;
+} MSH_RUN <read=Str("Material %d | Indices %u -> %u | Vertices %u..%u", this.materialID, this.indexStart, this.indexStart + this.indexCount, this.vertexIndexMinimum, this.vertexIndexMaximum)>;
 
 //------------------------------------------------------------------------------------------
 
 struct {
     MSH_HEADER Header;
     if (Header.vertexCount > 0) MSH_VERTEX Vertices[Header.vertexCount] <optimize=false>;
-    if (Header.faceCount > 0)   VEC3US Faces[Header.faceCount / 3]      <optimize=false>;
-    if (Header.meshCount > 0)   MSH_MATERIAL Material[Header.meshCount] <optimize=false>;
+    if (Header.indexCount > 0)  VEC3US     Faces[Header.indexCount / 3];
+    if (Header.runCount > 0)    MSH_RUN    Runs[Header.runCount]        <optimize=false>;
 } MSH <name="Tomb Raider: Angel of Darkness Remastered .MSH Static Mesh">;
 
 //------------------------------------------------------------------------------------------

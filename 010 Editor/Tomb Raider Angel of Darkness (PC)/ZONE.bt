@@ -1,0 +1,180 @@
+//-------------------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: ZONE.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Tomb Raider: Angel of Darkness (Remastered)'s level zone modules
+//  Category: Levels
+// File Mask: *.Z00 | *.Z01 | *.Z02 | *.Z03 | *.Z04 | *.Z05 | *.Z06
+//  ID Bytes:
+//   History:
+//-------------------------------------------------------------------------------------------------
+
+// <LEVEL>.Z%02d is an entry of DATA\MAPS\<LEVEL>.GMX: One streaming zone's materials, textures, meshes and geometry. Every offset in it is relative to the start of the module.
+
+// Materials: SYS_DRAW_MATERIAL {flags, ntextures, itextures[4] = diffuse (UV1), lightmap (UV2), bump, bump2}.
+//   Room pass ("blend") = (flags & 3) | ((flags >> 14) & 4): 0 Copy, 1 AlphaBlend (premultiplied), 2 Add, 3 AlphaCut, 4 Sub,
+//   5 CopyDouble (two-sided) -- blendFlags_0 in tomb6.dll names them.
+//   Texture i is replaced in the remaster by TEX\<AREA\<LEVEL>_Z<zone>.MAP entry i>.DDS (sysAddRoomTexturesToTextureArray);
+//   the embedded pixels are the original game's (DXT1 / DXT3 / A8R8G8B8, full mip chain).
+
+// Mesh Groups: a group header is followed by a u32 command stream ending in -1 (SYS_DRAW_CRP::CalculateMeshGroups):
+//   k >= 0   draw mesh k with 3 floats rot x/y/z (degrees):        v * Rz * Ry * Rx * current
+//   -2       push the matrix,  -3 pop it
+//   -4       6 floats: translate xyz, rot x/y/z (degrees):         current = T * Rz * Ry * Rx * current
+//   (row vectors; the stack pre-multiplies). Object nodes (RMX.bt) and the fakes below instance groups. Group indices are
+//   global across a level's zones; a zone stores -1 for groups it doesn't use.
+
+// Platform Data: rooms {BindHash, SYS_D3D_ROOM} (vertices relative to the RMX room's Position), then one SYS_D3D_ROOM per
+//   mesh header. A run's materialID indexes this zone's material pool. A blob whose version != 4 is an 8-byte stub.
+//   HD: DATA\MESHES\<ShapeHash %u>.MSH replaces a mesh when it exists (see MSH.bt for the hard-coded rooms/variants).
+
+// Fakes: zone-wide nodes (distant scenery) linked by dword[1]
+//        SrcRoom (+0x7E) = mesh group
+//        NodeFlags & 8 = drawn round the camera (sky) else at pos * scale
+//        UserPad = room-visibility bit (mapOverrideFakeVisibility).
+
+LittleEndian();
+#include "../Common.bt"
+
+//-------------------------------------------------------------------------------------------------
+
+typedef struct {
+    uint roomDataOffset     <name="Room Data Offset", comment="Collision strips / octree per room">;
+    uint textureDataOffset  <name="Material Pool Offset">;
+    uint meshDataOffset     <name="Mesh Data Offset">;
+    uint platformDataOffset <name="Platform Data Offset", comment="Geometry">;
+    uint fakesOffset        <name="First Fake Node Offset">;
+} ZONE_HEADER;
+
+typedef struct {
+    uint flags     <name="Flags", format=hex>;
+    uint textureCount <name="Texture Count">;
+    int  textureIndices[4] <name="Textures", comment="Diffuse, lightmap, bump, bump2 (-1 = none)">;
+} MATERIAL <read=Str("Pass %d | Diffuse %d | Lightmap %d | Bump %d", (this.flags & 3) | ((this.flags >> 14) & 4), this.textureIndices[0], this.textureIndices[1], this.textureIndices[2])>;
+
+typedef enum <uint> {
+    TEX_A8R8G8B8 = 21,
+    TEX_DXT1     = 0x31545844,
+    TEX_DXT3     = 0x33545844
+} TEXTURE_FORMAT;
+
+typedef struct {
+    TEXTURE_FORMAT format <name="Format">;
+    uint use;
+    uint frameCount, frameRate;
+    uint mipCount <name="Mip Count">;
+    uint Width;
+    uint Height;
+    uint dataSize <name="Data Size">;
+    uint dataPointer, textureHandle;
+} TEXTURE <read=Str("%s %ux%u", EnumToString(this.format), this.Width, this.Height)>;
+
+typedef struct {
+    VEC3F Min;
+    uint  StripCount;
+    VEC3F Max;
+    uint  StripIndices;
+    uint  ShapeHash  <name="Shape Hash", comment="DATA\\MESHES\\<%u>.MSH">;
+    int   lodCount;
+    uint  platformDataOffset;
+    int   MeshFlags  <format=hex>;
+    uint  InstanceBinding <format=hex>;
+    uint  ObjectCollision;
+    uint  AliasHash  <format=hex>;
+    int   CollideMeshIdx;
+    int   brokenCount    <comment="Broken versions follow this mesh">;
+    int   pad[3];
+} MESH_HEADER <read=Str("Shape %u", this.ShapeHash)>;
+
+typedef struct (int groupIndex) {
+    local int Index <hidden=true> = groupIndex;
+    VEC3F Min;
+    int   GroupFlags <format=hex>;
+    VEC3F Max;
+    short totalMeshCount, collisionMeshCount;
+    local int command <hidden=true>;
+    while ((command = ReadInt(FTell())) != -1) {
+        if (command >= 0)       struct { int Mesh; VEC3F Rotation <comment="Degrees">; } Draw;
+        else if (command == -4) struct { int Op; VEC3F Translate; VEC3F Rotation <comment="Degrees">; } Transform;
+        else                    struct { int Op <comment="-2 push, -3 pop">; } Stack;
+    }
+    int End;
+} MESH_GROUP;
+
+typedef struct {
+    uint fileSize <name="Size">;
+    uint Version;
+    if (Version == 4) {
+        uint materialFlags <name="Material Flags", comment="Runtime", format=hex>;
+        uint vertexCount, verticesPointer, indexCount, indicesPointer, runCount, runsPointer, runtime[2], vertexBufferOffset, indexBufferOffset; // 52-byte header (MSH.bt MSH_HEADER)
+        struct { VEC3F Position; VEC2F UV1, UV2; VEC3UB Normal, Tangent, Bitangent; ubyte Color[3]; } Vertices[vertexCount];
+        ushort Indices[indexCount];
+        struct { uint primitiveCount, indexCount, indexStart; int materialID, bumpTextureID; uint vertexIndexMinimum, vertexIndexMaximum; ubyte primitiveType, Clipped; ushort runID; VEC4F boundingBoxMinimum, boundingBoxMaximum; } Runs[runCount];
+        FSeek(startof(this) + fileSize); // the platform data advances by this size
+    }
+} D3D_ROOM <read=Str("v%u | %u bytes", this.Version, this.fileSize)>;
+
+typedef struct {
+    uint  previousOffset, nextOffset <comment="Module-relative">;
+    uint  ctrl[4];
+    int   UserPad;
+    uint  listBaseOffset;
+    VEC4F pos, rot <comment="Degrees">, vel, scl;
+    float Timer;
+    uint  Hash <format=hex>;
+    int   NodeType, NodeFlags <format=hex>;
+    uint  eventCurrentOffset[2];
+    int   eventRemainCount;
+    short Room;
+    ushort SrcRoom <name="Mesh Group">;
+    uint  scriptHandle;
+    int   msgHandlersOffset[2];
+} FAKE <read=Str("Group %u | (%.0f, %.0f, %.0f)", this.SrcRoom, this.pos.X, this.pos.Y, this.pos.Z)>;
+
+//-------------------------------------------------------------------------------------------------
+
+struct {
+    ZONE_HEADER Header <name="Header">;
+
+    FSeek(Header.textureDataOffset);
+    struct {
+        uint materialCount, materialsOffset, textureCount, texturesOffset;
+        MATERIAL Materials[materialCount];
+        TEXTURE  Textures[textureCount];
+        local int t;
+        for (t = 0; t < textureCount; t++) struct {
+            local int Texture <hidden=true> = t;
+            ubyte Data[Textures[t].dataSize];
+        } Pixels <name=Str("Texture %d pixels", this.Texture)>;
+    } MaterialPool <name="Material Pool">;
+
+    FSeek(Header.meshDataOffset);
+    struct {
+        uint meshCount, groupCount;
+        int  GroupOffsets[groupCount] <comment="-1 = group not in this zone">;
+        MESH_HEADER Meshes[meshCount];
+        local int g; local uint64 back;
+        for (g = 0; g < groupCount; g++) if (GroupOffsets[g] >= 0) { back = FTell(); FSeek(GroupOffsets[g]); MESH_GROUP Group(g) <name=Str("Group %d", this.Index)>; FSeek(back); }
+    } MeshData <name="Meshes + Mesh Groups">;
+
+    FSeek(Header.platformDataOffset);
+    struct {
+        uint roomCount;
+        local int r;
+        for (r = 0; r < roomCount; r++) struct {
+            uint BindHash <format=hex>;
+            D3D_ROOM Geometry;
+        } Rooms;
+        uint meshCount;
+        D3D_ROOM Meshes[meshCount] <optimize=false>;
+    } PlatformData <name="Platform Data (Geometry)">;
+
+    if (Header.fakesOffset) {
+        local uint fake = ReadUInt(Header.fakesOffset);
+        while (fake) { FSeek(fake); FAKE Fakes; fake = ReadUInt(fake + 4); }
+    }
+} ZONE;
+
+//-------------------------------------------------------------------------------------------------

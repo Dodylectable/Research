@@ -82,22 +82,22 @@ typedef struct {
     // Parse sub-blocks based on relative offsets
     if (shaderCount > 0) {
         FSeek(startPosition + offsetShaders);
-        MD3_SHADER Shaders[shaderCount] <optimize=false, bgcolor=cLtGray>;
+        MD3_SHADER Shaders[shaderCount] <optimize=false>;
     }
 
     if (faceCount > 0) {
         FSeek(startPosition + offsetTris);
-        MD3_TRIANGLE Triangles[faceCount] <optimize=false, bgcolor=cLtRed>;
+        MD3_TRIANGLE Triangles[faceCount] <optimize=false>;
     }
 
     if (vertexCount > 0) {
         FSeek(startPosition + offsetST);
-        MD3_TEXCOORD TexCoords[vertexCount] <optimize=false, bgcolor=cLtPurple>;
+        MD3_TEXCOORD TexCoords[vertexCount] <optimize=false>;
     }
 
     if (vertexCount > 0 && frameCount > 0) {
         FSeek(startPosition + offsetXYZNormal);
-        MD3_VERTEX Vertices[vertexCount * frameCount] <optimize=false, bgcolor=cLtYellow>;
+        MD3_VERTEX Vertices[vertexCount * frameCount] <optimize=false>;
     }
 
     FSeek(startPosition + offsetEnd);
@@ -106,21 +106,21 @@ typedef struct {
 //---------------------------------------------------------------
 
 struct {
-    MD3_HEADER header <name="Header", bgcolor=cLtBlue>;
+    MD3_HEADER header <name="Header">;
 
     if (header.frameCount > 0 && header.offsetFrames > 0) {
         FSeek(header.offsetFrames);
-        MD3_FRAME Frames[header.frameCount] <name="Global Frames", optimize=false, bgcolor=cLtGreen>;
+        MD3_FRAME Frames[header.frameCount] <name="Global Frames", optimize=false>;
     }
 
     if (header.tagCount > 0 && header.offsetTags > 0) {
         FSeek(header.offsetTags);
-        MD3_TAG Tags[header.tagCount * header.frameCount] <name="Attachment Tags", optimize=false, bgcolor=cLtAqua>;
+        MD3_TAG Tags[header.tagCount * header.frameCount] <name="Attachment Tags", optimize=false>;
     }
 
     if (header.surfaceCount > 0 && header.offsetSurfaces > 0) {
         FSeek(header.offsetSurfaces);
-        MD3_SURFACE Surfaces[header.surfaceCount] <name="Surfaces", optimize=false, bgcolor=cDkGreen>;
+        MD3_SURFACE Surfaces[header.surfaceCount] <name="Surfaces", optimize=false>;
     }
 } MD3 <name="id Software id Tech 3 .MD3 Model">;
 

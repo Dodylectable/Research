@@ -34,11 +34,11 @@ typedef struct { VEC4F Row1 <name="Row 1">, Row2 <name="Row 2">, Row3 <name="Row
 
 typedef struct {
     uint   Version;
-    String sourceFilePath <name="Source File Path">;
+    PString32 sourceFilePath <name="Source File Path">;
     uint   floatSize      <name="Float Size", comment="Always 4 (likely sizeof(float)) - Also used as a stride/version marker.">;
     uint   boneCount      <name="Bone Count", comment="Number of bones defined in this file (may be a subset of the full rig)">;
     FSkip(8); // Reserved
-} SKEL_HEADER <read=Str("Source Asset: %s | %u Bones", this.sourceFilePath.ActualString, this.boneCount)>;
+} SKEL_HEADER <read=Str("Source Asset: %s | %u Bones", this.sourceFilePath.actualString, this.boneCount)>;
 
 // PARENT INDEX ARRAY: One entry per bone in this file. Each value is the index of that bone's PARENT in the full shared character skeleton
 // And not this file's local bone list. Values can exceed boneCount because they reference the broader rig.
@@ -70,7 +70,7 @@ typedef struct {
 
 typedef struct {
     uint   nameCount       <name="Bone Name Count", comment="Always equals boneCount">;
-    String Name[nameCount] <name="Bone Name", optimize=false>;
+    PString32 Name[nameCount] <name="Bone Name", optimize=false>;
 } SKEL_BONE_NAME_ARRAY <name="Bone Names">;
 
 typedef struct {

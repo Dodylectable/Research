@@ -44,12 +44,12 @@ typedef struct {
 } BF_FILE_OFFSET <name="File Offsets", read=this.fileOffset>;
 
 typedef struct {
-    uint fileSize      <name="File Size",            comment="Uncompressed">;
-    uint fileUnknowA   <name="Unknown File Value A", format=hex>;
-    uint fileUnknownB  <name="Unknown File Value B", format=hex>;
-    uint fileFlags     <name="File Flags?",          comment="Possible flags?", format=hex>;
-    uint fileUnknownC  <name="File Hash?",           comment="Possible hash?",  format=hex>;
-    char fileName[64]  <name="File Name",            comment="Always 64 bytes long">;
+    uint fileSize     <name="File Size",            comment="Uncompressed">;
+    uint fileUnknownA <name="Unknown File Value A", format=hex>;
+    uint fileUnknownB <name="Unknown File Value B", format=hex>;
+    uint fileFlags    <name="File Flags?",          comment="Possible flags?", format=hex>;
+    uint fileUnknownC <name="File Hash?",           comment="Possible hash?",  format=hex>;
+    char fileName[64] <name="File Name",            comment="Always 64 bytes long">;
     if (arcVersion == 42) {
         uint fileUnknownD            <name="Unknown Value C">;
         char fileUnknownChecksum[32] <name="File Checksum?", comment="Looks like some sort of checksum or key">;

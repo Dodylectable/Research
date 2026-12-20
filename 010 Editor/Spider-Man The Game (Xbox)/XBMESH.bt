@@ -1,0 +1,143 @@
+//-------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: XBMESH.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering static and skeletal models from Spider-Man: The Game
+//  Category: Models
+// File Mask: *.xbmesh
+//  ID Bytes: 58 42 58 4D
+//   History: 
+//-------------------------------------------------------------------------------------
+
+// Models are left-handed
+// Matrices are row-major and store the bone's model-space bind pose.
+
+LittleEndian();
+#include "../Common.bt"
+
+const uint XBMESH_MAGIC <hidden=true> = 0x4D584258;
+
+typedef struct {
+    char  Magic[4];
+    uint  Version                      <format=hex>;
+    uint  unknown_08                   <comment="Always 1", format=hex>;
+    uint  unknown_0C                   <comment="Always 1", format=hex>;
+    uint  unknown_10                   <format=hex>;
+    uint  vertexBufferDescriptorOffset <name="Vertex Buffer Descriptor Offset", comment="Absolute">;
+    uint  unknown_18                   <format=hex, comment="Index data offset on skeletal meshes | vertexBufferDescriptorOffset on static meshes">;
+    uint  unknown_1C                   <format=hex>;
+    uint  Flags                        <format=hex, comment="0x01000021: Skinned?">;
+    uint  unknown_24                   <format=hex>;
+    uint  unknown_28                   <format=hex>;
+    uint  unknown_2C                   <format=hex, comment="0x1198: Lands inside the palette block, No idea what it's for">;
+    char  meshName[32]                 <name="Mesh Name">;
+    VEC4F boundCenter;
+    float boundRadius;
+    uint  unknown_64                   <format=hex>;
+    uint  unknown_68                   <format=hex>;
+    uint  boneCount                    <name="Bone Count">;
+    uint  boneOffset                   <name="Bone Data Offset", comment="Absolute">;
+    uint  meshCount                    <name="Mesh Count">;
+    uint  meshTableOffset              <name="Mesh Table Offset", comment="Absolute">;
+    uint  vertexStride                 <name="Vertex Stride", comment="36: Static | 44: Skinned">;
+} XBXM_HEADER;
+
+typedef struct { VEC4F Row[4]; } XBXM_BONE_MATRIX;
+
+typedef struct {
+    uint   Flags                  <comment="0x149410 / 0x149480 (env-mapped)", format=hex>;
+    uint   unknown_04[5]          <format=hex>;
+    char   diffuseMapName[36]     <comment="Empty on env-only batch">;
+    uint   unknown_3C             <comment="0xFF", format=hex>;
+    uint   unknown_40[20]         <format=hex>;
+    char   environmentMapName[36] <comment="0x90 in the struct">;
+    uint   unknown_B4             <comment="0x33 when environmentMapName is set", format=hex>;
+    uint   unknown_B8[4]          <format=hex>;
+    VEC4UB Color;
+    uint   unknown_CC[5]          <format=hex>;
+} XBXM_MATERIAL <read=ReadMaterial>;
+
+string ReadMaterial(XBXM_MATERIAL &m) {
+    local string Str = m.diffuseMapName;
+    if (m.environmentMapName[0] != 0) Str += " + env " + m.environmentMapName;
+    return Str;
+}
+
+typedef struct {
+    uint   vertexBufferDescriptorOffset <name="Vertex Buffer Descriptor Offset", comment="Absolute">;
+    uint   indexStart                   <name="Face Index Start">;
+    uint   indexCount                   <name="Face Index Count", comment="One triangle strip">;
+    uint   materialOffset               <name="Material Offset",  comment="Absolute">;
+    float  Radius;
+    VEC4F  Center;
+    uint   paletteCount                 <name="Palette Count">;
+    uint   paletteOffset                <name="Palette Offset",   comment="Absolute">;
+    uint   unknown_2C[3]                <format=hex>;
+
+    local int64 currentPosition <hidden=true> = FTell();
+    FSeek(materialOffset);
+    XBXM_MATERIAL Material;
+    if (paletteCount > 0) {
+        FSeek(paletteOffset);
+        ushort Palette[paletteCount] <comment="Vertex bone index -> Skeleton bone">;
+    }
+    FSeek(currentPosition);
+} XBXM_MESH_TABLE <read=Str("%s: %u Indices from Index %u | %u Bones", ReadMaterial(this.Material), this.indexCount, this.indexStart, this.paletteCount)>;
+
+typedef struct {
+    uint vertexDataOffset <name="Vertex Data Offset", comment="Absolute">;
+    uint unknown_04[3]    <format=hex>;
+    uint vertexCount      <name="Vertex Count">;
+    uint indexDataOffset  <name="Index Data Offset",  comment="Absolute">;
+    uint unknown_18[3]    <format=hex>;
+    uint indexCount       <name="Index Count">;
+} XBXM_VERTEX_BUFFER_DESCRIPTOR <name="Vertex Descriptor", read=Str("Vertex Data Offset: %u | Index Data Offset: %u | %u Vertices | %u Indices",
+                                                                    this.vertexDataOffset, this.indexDataOffset, this.vertexCount, this.indexCount)>;
+
+typedef struct {
+    VEC3F  Position;
+    VEC4UB vertexColor <name="Vertex Color">;
+    NORMPACKED3 Normal;
+    VEC2F  UV0;
+    VEC2F  UV1 <comment="Lightmap?">;
+    if (Header.vertexStride == 44) {
+        VEC4UB  boneIndices <name="Bone Indices">;
+        VEC4UBN boneWeights <name="Bone Weights">;
+    }
+} XBXM_VERTEX;
+
+//-------------------------------------------------------------------------------------
+
+struct {
+    XBXM_HEADER Header;
+
+    if (FileSize() < 0x20 || ReadUInt(0) != XBMESH_MAGIC) {
+        Warning("Not an XBMESH model.");
+        return -1;
+    }
+    if (Header.vertexStride != 36 && Header.vertexStride != 44) {
+        Warning("Vertex Stride %u isn't mapped.", Header.vertexStride);
+        return -1;
+    }
+
+    if (Header.boneCount > 0) {
+        FSeek(Header.boneOffset);
+        XBXM_BONE_MATRIX Skeleton[Header.boneCount];
+    }
+
+    FSeek(Header.meshTableOffset);
+    XBXM_MESH_TABLE Meshes[Header.meshCount] <optimize=false>;
+
+    FSeek(Header.vertexBufferDescriptorOffset);
+    XBXM_VERTEX_BUFFER_DESCRIPTOR VertexBufferDescriptor;
+
+    FSeek(VertexBufferDescriptor.indexDataOffset);
+    ushort Indices[VertexBufferDescriptor.indexCount];
+
+    FSeek(VertexBufferDescriptor.vertexDataOffset);
+    XBXM_VERTEX Vertices[VertexBufferDescriptor.vertexCount] <optimize=false>;
+} XBMESH <name="Spider-Man: The Game .XBMESH Model">;
+
+//-------------------------------------------------------------------------------------

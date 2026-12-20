@@ -122,43 +122,43 @@ typedef enum <uint> {
     SHAPE                 = 0x5204D557, // .shp
     SHAPE_WEIGHT          = 0x60524FBB, // .shw
     SHAPE_AREA_HIT        = 0x754B82B4  // .ahs
-} FORMAT_TYPE;
+} ASSET_TYPE;
 
 //--------------------------------------------------------------------------------------------------
 
 typedef struct {
-    char Magic[4]    <name="Magic", comment="ARC: LE | CRA: BE">;
-    ushort Version   <name="Version">;
-    ushort FileCount <name="File Count">;
+    char   Magic[4]  <comment="ARC: LE | CRA: BE">;
+    ushort Version;
+    ushort fileCount <name="File Count">;
     if (Version == 16) FSkip(4); // Reserved
     if (Version >= 17) uint Unknown <format=hex>;
-} ARC_HEADER <name="Header", read=Str("ARC Version %d | %d Files", this.Version, this.FileCount)>;
+} ARC_HEADER <name="Header", read=Str("ARC Version %u | %u Files", this.Version, this.fileCount)>;
 
 typedef struct {
-    char FileName[64]         <name="File Name">;
-    FORMAT_TYPE FormatHash    <name="File Format Extension Hash", comment="CRC32", format=hex>;
-    uint FileSizeCompressed   <name="File Size (Compressed)",     comment="ZLib or LZX">;
-    uint FileSizeUncompressed <name="File Size (Uncompressed)",   comment="Flagged with 0x40000000">;
-    if (Header.Version == 9) FORMAT_TYPE FormatHash2 <name="File Format Extension Hash", format=hex>;
-    uint FileOffset <name="File Offset", comment="Absolute">;
+    char fileName[64]         <name="File Name">;
+    ASSET_TYPE assetHash      <name="Asset Extension Hash",     comment="CRC32", format=hex>;
+    uint fileSizeCompressed   <name="File Size (Compressed)",   comment="ZLib or LZX">;
+    uint fileSizeUncompressed <name="File Size (Uncompressed)", comment="Flagged with 0x40000000">;
+    if (Header.Version == 9) ASSET_TYPE assetHashDup <name="Asset Extension Hash (Duplicated)", format=hex>;
+    uint fileOffset           <name="File Offset", comment="Absolute">;
 
-    local uint RealUncompressedSize <hidden=true> = FileSizeUncompressed & 0x3FFFFFFF;
-    local uint RealCompressedSize   <hidden=true> = FileSizeCompressed   & 0x3FFFFFFF;
-    local uint ActualSize           <hidden=true> = (RealCompressedSize == 0) ? RealUncompressedSize : RealCompressedSize;
-    if (ActualSize > 0 && FileOffset > 0 && FileOffset < FileSize()) {
-        local uint64 CurrentPosition <hidden=true> = FTell();
-        FSeek(FileOffset);
-        byte FileData[ActualSize] <name="File Data">;
-        FSeek(CurrentPosition);
+    local uint realUncompressedSize <hidden=true> = fileSizeUncompressed & 0x3FFFFFFF;
+    local uint realCompressedSize   <hidden=true> = fileSizeCompressed   & 0x3FFFFFFF;
+    local uint actualSize           <hidden=true> = (realCompressedSize == 0) ? realUncompressedSize : realCompressedSize;
+    if (actualSize > 0 && fileOffset > 0 && fileOffset < FileSize()) {
+        local uint64 currentPosition <hidden=true> = FTell();
+        FSeek(fileOffset);
+        byte fileData[actualSize] <name="File Data">;
+        FSeek(currentPosition);
     }
-} ARC_ENTRY <read=Str("%s | File Size: %u bytes | File Offset: %u | File Type: %s", this.FileName, this.FileSizeCompressed, this.FileOffset, EnumToString(this.FormatHash))>;
+} ARC_ENTRY <read=Str("%s | File Size: %u bytes | File Offset: %u | File Type: %s", this.fileName, this.fileSizeCompressed, this.fileOffset, EnumToString(this.assetHash))>;
 
 //--------------------------------------------------------------------------------------------------
 
 struct {
     ARC_HEADER Header;
     if (Header.Magic == "0x00435241") BigEndian(); else LittleEndian();
-    if (Header.FileCount > 0) ARC_ENTRY Entries[Header.FileCount] <optimize=false>;
+    if (Header.fileCount > 0) ARC_ENTRY Entries[Header.fileCount] <optimize=false>;
 } ARC <name="CAPCOM MT Framework .ARC Archive">;
 
 //--------------------------------------------------------------------------------------------------

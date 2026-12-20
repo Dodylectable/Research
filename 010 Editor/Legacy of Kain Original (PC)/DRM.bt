@@ -1,0 +1,604 @@
+//------------------------------------------------------------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: DRM.bt
+//   Authors: Dodylectable
+//   Version: 2.5
+//   Purpose: Reverse engineering Legacy of Kain: Soul Reaver I-II/Defiance (Remastered)'s original objects, models, levels and animations.
+//  Category: Archives, Levels, Models, Animations
+// File Mask: *.x64.drm | *.drm
+//  ID Bytes: 0B 00 00 00
+//   History:
+//------------------------------------------------------------------------------------------------------------------------------------------
+
+LittleEndian();
+#include "../Common.bt"
+
+//-------------------------------------------------------------------------------------------------
+// HOW THE GAME READS THIS FILE
+//-------------------------------------------------------------------------------------------------
+// A DRM is a bundle of sections that the game loads into separate memory blocks and then links together.
+// The streaming loader:
+//   1. Reads the header and the section table, Padded to 16 bytes.
+//   2. For every section: Reads its relocation table (Padded to 16), Then its data (Padded to 16).
+//   3. Patches every relocation: The 8 bytes at Data + Offset hold a PACKED pointer in their low dword
+//      Section index in the top 10 bits and offset in the low 22 (High dword is always 0). The game replaces those 8 bytes with a real 64-bit pointer.
+//   4. Section 0 is the root: An Object for object DRMs (kain, force, arrow, etc.) or a Level.
+
+// Type 2 sections are animations shared between DRMs by their ID; If one with that ID is already loaded the game skips this copy entirely (It sets the flags field to 1 at runtime).
+// SOUL REAVER 2 (PCEnglish\<name>.drm, version 8): The same container with 4-byte pointers and 12-byte section headers {size, size, size} meanwhile Defiance has 8 byte pointers instead.
+//-------------------------------------------------------------------------------------------------
+
+local uint   g_Version           <hidden=true> = ReadUInt(0);  // 8 = Soul Reaver 2 | 11 = Defiance
+local uint   g_SectionCount      <hidden=true> = ReadUInt(4);
+local uint64 g_SectionData[4096] <hidden=true>;                // File offset of every section's data
+local uint   g_SectionSize[4096] <hidden=true>;
+local uint   g_SectionIndex      <hidden=true> = 0;
+
+// Pre-pass: Locate every section's data up front so pointers can be followed from anywhere.
+local uint64 g_Cursor <hidden=true> = AlignUp(8 + 12 * g_SectionCount, 16);
+local uint   g_Index  <hidden=true>;
+for (g_Index = 0; g_Index < g_SectionCount && g_Index < 4096; g_Index++) {
+    g_SectionSize[g_Index] = ReadUInt(8 + 12 * g_Index);
+    g_SectionData[g_Index] = g_Cursor + AlignUp(4 + 4 * ReadUInt(g_Cursor), 16);
+    g_Cursor               = g_SectionData[g_Index] + AlignUp(g_SectionSize[g_Index], 16);
+}
+
+//-------------------------------------------------------------------------------------------------
+// POINTERS
+//-------------------------------------------------------------------------------------------------
+// A pointer field is 8 bytes on disk. 0 means null (A relocation could technically encode
+// "Section 0 + 0x0" the same way, But none of the 44655 relocations in the checked files do).
+//-------------------------------------------------------------------------------------------------
+
+string ReadPacked(uint Packed) {
+    if (Packed == 0) return "null";
+    return Str("Section %u + 0x%X", Packed >> 22, Packed & 0x3FFFFF);
+}
+
+// File offset a packed pointer refers to, Or -1 for null / a section that doesn't exist.
+int64 Resolve(uint Packed) {
+    if (Packed == 0 || (Packed >> 22) >= g_SectionCount) return -1;
+    return g_SectionData[Packed >> 22] + (Packed & 0x3FFFFF);
+}
+
+typedef struct {
+    uint Packed <format=hex, comment="Section Index (Top 10 bits) | Offset (Low 22 bits).">;
+    uint High   <hidden=true>;
+} DRM_PTR <read=ReadPacked(this.Packed)>;
+
+//-------------------------------------------------------------------------------------------------
+// HEADER
+//-------------------------------------------------------------------------------------------------
+
+typedef enum <ushort> {
+    GENERAL   = 0,
+    ANIMATION = 2
+} DRM_SECTION_TYPE;
+
+struct DRM_SECTION_HEADER;
+string ReadSectionHeader(DRM_SECTION_HEADER &Header) {
+    if (g_Version == 8) return Str("%u bytes", Header.sectionSize);
+    return Str("%s | %u bytes | ID 0x%X", EnumToString(Header.sectionType), Header.sectionSize, Header.sectionID);
+}
+
+typedef struct {
+    uint sectionSize <name="Section Size", comment="Bytes of data, Padded to 16 in the file.">;
+    if (g_Version == 8) { uint sizeCopies[2] <name="Size Copies", comment="Soul Reaver 2: the size twice more. No section types; animations are reached through the Object's animList.">; }
+    else {
+        DRM_SECTION_TYPE sectionType <name="Section Type", comment="0: General | 2: Animation (Shared by ID). The only two types the shipped files use.">;
+        ushort           flags       <name="Flags",        comment="Always 0 on disk; The game sets 1 when it skips an animation that's already loaded.">;
+        uint             sectionID   <name="Section ID",   comment="Animation ID for type 2 (Matches the Object's animation list), 0 otherwise.", format=hex>;
+    }
+} DRM_SECTION_HEADER <read=ReadSectionHeader>;
+
+//-------------------------------------------------------------------------------------------------
+// SECTIONS
+//-------------------------------------------------------------------------------------------------
+
+typedef struct {
+    uint offset <format=hex, comment="Offset inside this section's data of an 8-byte pointer field.">;
+    local uint Target <hidden=true> = ReadUInt(g_SectionData[g_SectionIndex] + offset);
+} DRM_RELOCATION <read=Str("+0x%X -> %s", this.offset, ReadPacked(this.Target))>;
+
+struct DRM_SECTION;
+string ReadSection(DRM_SECTION &Section) { return Str("Section #%u | %u Relocations | %u bytes", Section.Index, Section.relocationCount, Section.Size); }
+
+typedef struct {
+    local uint Index <hidden=true> = g_SectionIndex;
+    local uint Size  <hidden=true> = g_SectionSize[g_SectionIndex];
+
+    uint relocationCount <name="Relocation Count">;
+    if (relocationCount > 0) DRM_RELOCATION Relocations[relocationCount] <optimize=false>;
+    if (FTell() < g_SectionData[Index]) ubyte relocationPadding[g_SectionData[Index] - FTell()] <name="Padding">;
+
+    if (Size > 0) ubyte Data[Size] <name="Section Data">;
+    if (PaddingTo(Size, 16)) ubyte dataPadding[PaddingTo(Size, 16)] <name="Padding">;
+
+    g_SectionIndex++;
+} DRM_SECTION <read=ReadSection>;
+
+//-------------------------------------------------------------------------------------------------
+// MODELS
+//-------------------------------------------------------------------------------------------------
+// Positions are signed shorts multiplied by the model's per-axis Scale. Faces index the vertex list directly.
+// A vertex's Segment below segmentCount is a bone; Numbers from segmentCount up to segmentCount + virtualSegmentCount are virtual (blended) segments.
+//-------------------------------------------------------------------------------------------------
+
+// bfloat16 (The upper 16 bits of a float) to float. Done by rebuilding the float's bytes rather than with Pow() math which produced "inf" in here for perfectly normal values.
+double BF16(ushort Value) {
+    local uchar Bytes[4];
+    Bytes[0] = 0;
+    Bytes[1] = 0;
+    Bytes[2] = Value & 0xFF;
+    Bytes[3] = (Value >> 8) & 0xFF;
+    local double Result = ConvertBytesToFloat(Bytes);
+    return Result;
+}
+
+string ReadBF16(ushort Value) { return Str("%.6g", BF16(Value)); }
+
+typedef struct {
+    ushort U <read=ReadBF16>;
+    ushort V <read=ReadBF16>;
+} DRM_UV <read=Str("(U: %.6g | V: %.6g)", BF16(this.U), BF16(this.V))>;
+
+typedef struct {
+    VEC3SS Position    <comment="Multiply by the model's Scale.">;
+    FSkip(2); // Reserved
+    ubyte  normalIndex <name="Normal Index", comment="Index into the engine's fixed 252-entry normal table (int16 xyz, 4096 = 1.0); The vertex normal.">;
+    ubyte  Unknown     <comment="Often equals Normal Index otherwise I don't know", format=hex>;
+    short  Segment     <comment="Bone or virtual segment this vertex follows.">;
+    DRM_UV UV          <comment="bfloat16 each, V runs top-down. 0xC8B1C8B1 (-362496, -362496) = environment-mapped vertex: The UV is generated from the normal at runtime (see envMappedVertices).">;
+} DRM_VERTEX <read=Str("(%d, %d, %d) | Segment %d | UV (%.6g, %.6g)", this.Position.X, this.Position.Y, this.Position.Z, this.Segment, BF16(this.UV.U), BF16(this.UV.V))>;
+
+typedef struct {
+    ushort Vertex[3]  <comment="Indices into the vertex list.">;
+    ushort Attributes <comment="Not reversed yet. The high byte is always a multiple of 4.", format=hex>;
+} DRM_FACE <read=Str("%u, %u, %u | 0x%04X", this.Vertex[0], this.Vertex[1], this.Vertex[2], this.Attributes)>;
+
+typedef struct {
+    VEC4F   Pivot       <comment="Relative to the parent segment. A vertex's bind position = its position x Scale + the chained pivots.">;
+    int     Flags       <format=hex>;
+    short   firstVertex <name="First Vertex">;
+    short   lastVertex  <name="Last Vertex">;
+    int     Parent      <comment="-1 for the root.">;
+    FSkip(4); // Reserved
+    DRM_PTR hitInfo       <name="Hit Info">;
+} DRM_SEGMENT <read=Str("Parent %d | (%.2f, %.2f, %.2f)", this.Parent, this.Pivot.X, this.Pivot.Y, this.Pivot.Z)>;
+
+struct DRM_MODEL;
+string ReadModel(DRM_MODEL &Model) { return Str("%u Vertices | %u Faces | %u Segments (+%u Virtual)", Model.vertexCount, Model.faceCount, Model.segmentCount, Model.virtualSegmentCount); }
+
+typedef struct {
+    uint    version               <name="Version", format=hex, comment="Always 0x04C2042F; The game refuses other values (\"version %x for %s does not match game!\").">;
+    uint    segmentCount          <name="Segment Count">;
+    uint    virtualSegmentCount   <name="Virtual Segment Count">;
+    FSkip(4); // Reserved
+    DRM_PTR segmentList           <name="Segment List", comment="segmentCount DRM_SEGMENTs then virtualSegmentCount virtual ones (40 bytes each).">;
+    VEC4F   Scale                 <comment="Per-axis multiplier for vertex positions. W is always 1.">;
+    uint    vertexCount           <name="Vertex Count">;
+    FSkip(4); // Reserved
+    DRM_PTR vertexList            <name="Vertex List">;
+    uint    normalCount           <name="Normal Count">;
+    FSkip(4); // Reserved
+    DRM_PTR normalList            <name="Normal List">;
+    uint    faceCount             <name="Face Count">;
+    FSkip(4); // Reserved
+    DRM_PTR faceList              <name="Face List">;
+    DRM_PTR aniTextures           <name="Animated Textures">;
+    float   boundingRadius        <name="Bounding Radius", comment="maxRad">;
+    float   boundingRadiusSquared <name="Bounding Radius Squared", comment="maxRadSq">;
+    DRM_PTR startTextures;
+    DRM_PTR endTextures;
+    DRM_PTR animatedListInfo;
+    DRM_PTR animatedInfo;
+    DRM_PTR scrollInfo;
+    DRM_PTR textureStripInfo      <name="Texture Strips", comment="What the game draws: A chain of {int count, int tpageid (image = & 0x1FFF), int sortPush, int pad, DRM_PTR next} + ushort indices[count] (a triangle list), ending with count 0.">;
+    DRM_PTR envMappedVertices     <name="Environment-Mapped Vertices", comment="u32 count, ushort vertex indices[count]: the vertices whose UVs are generated (their stored UV is 0xC8B1C8B1).">;
+    DRM_PTR materialVertexColors;
+    DRM_PTR spectralVertexColors;
+    DRM_PTR shadowFaces;
+    DRM_PTR shadowEdges;
+
+    local int64 Here <hidden=true> = FTell();
+    if (Resolve(segmentList.Packed) >= 0 && segmentCount > 0) { FSeek(Resolve(segmentList.Packed)); DRM_SEGMENT Segments[segmentCount] <optimize=false>; }
+    if (Resolve(vertexList.Packed) >= 0  && vertexCount > 0)  { FSeek(Resolve(vertexList.Packed));  DRM_VERTEX  Vertices[vertexCount]  <optimize=false>; }
+    if (Resolve(faceList.Packed)   >= 0  && faceCount    > 0) { FSeek(Resolve(faceList.Packed));    DRM_FACE    Faces[faceCount]       <optimize=false>; }
+    if (Resolve(envMappedVertices.Packed) >= 0) {
+        FSeek(Resolve(envMappedVertices.Packed));
+        uint envMappedCount <name="Environment-Mapped Vertex Count">;
+        if (envMappedCount > 0) ushort envMapped[envMappedCount] <name="Environment-Mapped Vertices">;
+    }
+    FSeek(Here);
+} DRM_MODEL <read=ReadModel>;
+
+//-------------------------------------------------------------------------------------------------
+// OBJECT (Section 0 of object DRMs)
+// Only the fields the game's loader is confirmed to use are named.
+//-------------------------------------------------------------------------------------------------
+
+typedef struct {
+    ushort imageID <name="Image ID">;
+    ushort slot    <name="Slot", comment="Filled in at load time.">;
+} DRM_ID_PAIR <read=Str("%u", this.imageID)>;
+
+typedef struct {
+    local int64 Start <hidden=true> = FTell();
+    local int   Count <hidden=true> = 0;
+    while (ReadUShort(Start + 4 * Count) != 0) Count++;
+    if (Count > 0) DRM_ID_PAIR Images[Count];
+    ushort Terminator[2] <hidden=true>;
+} DRM_TEXTURE_LIST <read=Str("%d Images", this.Count)>;
+
+typedef struct {
+    ushort animationID <name="Animation ID", comment="Matches a type 2 section's ID.", format=hex>;
+    ushort Slot        <comment="Filled in at load time.">;
+} DRM_ANIM_ENTRY <read=Str("0x%X", this.animationID)>;
+
+typedef struct {
+    int     oflags        <name="Object Flags", format=hex, comment="Bit 31: Monster (Uses the attribute data at +0x48) | Bit 30: Physical object.">;
+    int     oflags2       <name="Object Flags 2", format=hex>;
+    int     objectID      <name="Object ID", comment="Index into the game's object name table.">;
+    uint    unknown0C     <format=hex>;
+    ubyte   unknown10[16];
+    short   modelCount     <name="Model Count">;
+    short   animationCount <name="Animation Count">;
+    uint    Padding0       <hidden=true>;
+    DRM_PTR modelList      <name="Model List",     comment="modelCount pointers to Models.">;
+    DRM_PTR animList       <name="Animation List", comment="{Animation ID, Slot} pairs, Ends with ID 0xFFFF.">;
+    DRM_PTR unknown38;
+    uint    unknown40[2]  <format=hex>;
+    DRM_PTR data          <name="Data", comment="Monster attributes when Object Flags bit 31 is set (Starts with 0xACE0018D).">;
+    ubyte   unknown50[24];
+    DRM_PTR unknown68     <comment="0xFFFF-terminated list of variable-length entries.">;
+    DRM_PTR unknown70;
+    DRM_PTR unknown78     <comment="Cleared by the game at load.">;
+    DRM_PTR textureList   <name="Texture List", comment="{Image ID, Slot} pairs ending with a 0 ID; This is what decides how many .x64.VRM images are read.">;
+    DRM_PTR objectList    <name="Related Objects", comment="0-terminated list of object IDs the game loads alongside this one.">;
+
+    local int64 Here <hidden=true> = FTell();
+    local int   i    <hidden=true>;
+    if (Resolve(modelList.Packed) >= 0) {
+        for (i = 0; i < modelCount; i++) {
+            FSeek(Resolve(ReadUInt(Resolve(modelList.Packed) + 8 * i)));
+            DRM_MODEL Models;
+        }
+    }
+    if (Resolve(animList.Packed) >= 0 && animationCount > 0) { FSeek(Resolve(animList.Packed)); DRM_ANIM_ENTRY Animations[animationCount]; }
+    if (Resolve(textureList.Packed) >= 0) { FSeek(Resolve(textureList.Packed)); DRM_TEXTURE_LIST Textures <comment="The .x64.VRM with the same name holds exactly these images, In this order.">; }
+    FSeek(Here);
+} DRM_OBJECT <read=Str("%d Models | %d Animations", this.modelCount, this.animationCount)>;
+
+//-------------------------------------------------------------------------------------------------
+// SOUL REAVER 2 MODELS AND OBJECT
+// The same structs with 4-byte pointers. The vertices and faces are the Defiance ones.
+//-------------------------------------------------------------------------------------------------
+
+typedef struct { uint Packed <format=hex, comment="Section Index (Top 10 bits) | Offset (Low 22 bits).">; } SR2_PTR <read=ReadPacked(this.Packed)>;
+
+typedef struct {
+    VEC4F   Pivot       <comment="Relative to the parent segment. A vertex's bind position = its position x Scale + the chained pivots.">;
+    int     Flags       <format=hex>;
+    short   firstVertex <name="First Vertex">;
+    short   lastVertex  <name="Last Vertex">;
+    int     Parent      <comment="-1 for the root.">;
+    SR2_PTR hitInfo     <name="Hit Info">;
+} SR2_SEGMENT <read=Str("Parent %d | (%.2f, %.2f, %.2f)", this.Parent, this.Pivot.X, this.Pivot.Y, this.Pivot.Z)>;
+
+typedef struct {
+    VEC4F   Pivot       <comment="Relative to the parent segment.">;
+    int     Flags       <format=hex>;
+    short   firstVertex <name="First Vertex">;
+    short   lastVertex  <name="Last Vertex">;
+    short   Index       <comment="Segment the vertices sit on.">;
+    short   weightIndex <name="Weight Index", comment="Second segment.">;
+    float   Weight;
+} SR2_VIRTUAL_SEGMENT <read=Str("Segments %d / %d | Weight %.3f", this.Index, this.weightIndex, this.Weight)>;
+
+struct SR2_MODEL;
+string ReadSR2Model(SR2_MODEL &Model) { return Str("%u Vertices | %u Faces | %u Segments (+%u Virtual)", Model.vertexCount, Model.faceCount, Model.segmentCount, Model.virtualSegmentCount); }
+
+typedef struct {
+    uint    version               <name="Version", format=hex, comment="Always 0x04C2041A.">;
+    uint    segmentCount          <name="Segment Count">;
+    uint    virtualSegmentCount   <name="Virtual Segment Count">;
+    SR2_PTR segmentList           <name="Segment List", comment="segmentCount SR2_SEGMENTs then virtualSegmentCount virtual ones (32 bytes each).">;
+    VEC4F   Scale                 <comment="Per-axis multiplier for vertex positions.">;
+    uint    vertexCount           <name="Vertex Count">;
+    SR2_PTR vertexList            <name="Vertex List">;
+    uint    normalCount           <name="Normal Count">;
+    SR2_PTR normalList            <name="Normal List">;
+    uint    faceCount             <name="Face Count">;
+    SR2_PTR faceList              <name="Face List">;
+    SR2_PTR aniTextures           <name="Animated Textures">;
+    float   boundingRadius        <name="Bounding Radius", comment="maxRad">;
+    float   boundingRadiusSquared <name="Bounding Radius Squared", comment="maxRadSq">;
+    SR2_PTR startTextures;
+    SR2_PTR endTextures;
+    SR2_PTR animatedListInfo;
+    SR2_PTR animatedInfo;
+    SR2_PTR scrollInfo;
+    SR2_PTR textureStripInfo      <name="Texture Strips", comment="What the game draws: A chain of {short vertexCount, short drawGroup, int tpageid (image = & 0x1FFF), int sortPush, SR2_PTR next} + ushort indices[vertexCount] (a triangle list). Ends at vertexCount 0.">;
+    SR2_PTR envMappedVertices     <name="Environment-Mapped Vertices", comment="u32 count, ushort vertex indices[count].">;
+    SR2_PTR materialVertexColors;
+    SR2_PTR spectralVertexColors;
+    SR2_PTR shadowFaces;
+    SR2_PTR shadowEdges;
+
+    local int64 Here <hidden=true> = FTell();
+    if (Resolve(segmentList.Packed) >= 0 && segmentCount > 0) {
+        FSeek(Resolve(segmentList.Packed));
+        SR2_SEGMENT Segments[segmentCount];
+        if (virtualSegmentCount > 0) SR2_VIRTUAL_SEGMENT virtualSegments[virtualSegmentCount] <name="Virtual Segments">;
+    }
+    if (Resolve(vertexList.Packed) >= 0 && vertexCount > 0) { FSeek(Resolve(vertexList.Packed)); DRM_VERTEX Vertices[vertexCount] <optimize=false>; }
+    if (Resolve(faceList.Packed)   >= 0 && faceCount   > 0) { FSeek(Resolve(faceList.Packed));   DRM_FACE   Faces[faceCount]      <optimize=false>; }
+    if (Resolve(envMappedVertices.Packed) >= 0) {
+        FSeek(Resolve(envMappedVertices.Packed));
+        uint envMappedCount <name="Environment-Mapped Vertex Count">;
+        if (envMappedCount > 0) ushort envMapped[envMappedCount] <name="Environment-Mapped Vertices">;
+    }
+    FSeek(Here);
+} SR2_MODEL <read=ReadSR2Model>;
+
+typedef struct {
+    int     oflags           <name="Object Flags", format=hex>;
+    short   objectID         <name="Object ID">;
+    short   sfxFileHandle    <name="SFX File Handle">;
+    short   modelCount       <name="Model Count">;
+    short   animationCount   <name="Animation Count">;
+    SR2_PTR modelList        <name="Model List",     comment="modelCount pointers to Models.">;
+    SR2_PTR animList         <name="Animation List", comment="animationCount pointers to keylists (typed below as Animations).">;
+    SR2_PTR animFXList       <name="Animation FX List">;
+    short   introDist        <name="Intro Distance">;
+    short   vvIntroDist      <name="Intro Distance (View Volume)">;
+    ushort  removeDist       <name="Remove Distance">;
+    ushort  vvRemoveDist     <name="Remove Distance (View Volume)">;
+    SR2_PTR data             <name="Data">;
+    SR2_PTR script           <name="Script">;
+    SR2_PTR objectName       <name="Object Name">;
+    SR2_PTR soundData        <name="Sound Data">;
+    int     oflags2          <name="Object Flags 2", format=hex>;
+    short   sectionA         <name="Section A">;
+    short   sectionB         <name="Section B">;
+    short   sectionC         <name="Section C">;
+    short   effectCount      <name="Effect Count">;
+    SR2_PTR effectList       <name="Effect List">;
+    SR2_PTR effectData       <name="Effect Data">;
+    SR2_PTR relocList        <name="Relocation List">;
+    SR2_PTR relocModule      <name="Relocation Module">;
+    SR2_PTR textureList      <name="Texture List", comment="{Image ID, Slot} pairs ending with a 0 ID.">;
+    SR2_PTR objectList       <name="Related Objects">;
+    ushort  lod1Dist         <name="LOD 1 Distance">;
+    ushort  lod2Dist         <name="LOD 2 Distance">;
+    short   lod1Model        <name="LOD 1 Model">;
+    short   lod2Model        <name="LOD 2 Model">;
+    ubyte   fadeColor[3]     <name="Fade Color", comment="Red, Green, Blue">;
+    char    fadeType         <name="Fade Type">;
+    int     fadeDefault      <name="Fade Default">;
+
+    local int64 Here <hidden=true> = FTell();
+    local int   i    <hidden=true>;
+    local int64 At   <hidden=true>;
+    if (Resolve(modelList.Packed) >= 0) {
+        for (i = 0; i < modelCount; i++) {
+            At = Resolve(ReadUInt(Resolve(modelList.Packed) + 4 * i));
+            if (At < 0) continue;
+            FSeek(At);
+            SR2_MODEL Models;
+        }
+    }
+    if (Resolve(textureList.Packed) >= 0) { FSeek(Resolve(textureList.Packed)); DRM_TEXTURE_LIST Textures <comment="The .VRM with the same name holds exactly these images, In this order.">; }
+    FSeek(Here);
+} SR2_OBJECT <read=Str("%d Models | %d Animations", this.modelCount, this.animationCount)>;
+
+// An object DRM's root points at Models with the expected version; Levels don't.
+int IsObjectDRM() {
+    if (g_SectionCount == 0) return 0;
+    local int64 ModelList = Resolve(ReadUInt(g_SectionData[0] + 0x28));
+    if (ReadShort(g_SectionData[0] + 0x20) <= 0 || ModelList < 0) return 0;
+    local int64 FirstModel = Resolve(ReadUInt(ModelList));
+    return FirstModel >= 0 && ReadUInt(FirstModel) == 0x04C2042F;
+}
+
+//-------------------------------------------------------------------------------------------------
+// ANIMATIONS (G2Anim keylists)
+//-------------------------------------------------------------------------------------------------
+// Defiance: every type-2 section is one keylist, at its data start (it carries its segment count).
+// Soul Reaver 2: the object (section 0: animationCount @0x0A, modelList @0x0C, animList @0x10, 4-byte
+// pointers) lists packed pointers to keylists, each its own section; the segment count is model 0's
+// segmentCount (+0x04; model version 0x04C2041A).
+//
+// TIME: keys are timePerKey apart in 1/3000 s (100 = one frame at 30 fps).
+//
+// CHANNELS: per segment up to nine, picked by the masks: rotation x y z (Euler, turns; matrix =
+// Rz * Ry * Rx, column vectors), scale x y z, translation x y z (offset from the parent; defaults to
+// the segment's pivot). A segment's local matrix is T * R * S. Segment 0's translation is ROOT
+// MOTION (the game moves the instance by its change). The data is split in sections (runs of
+// segments the game can play different animations on); a section ends where the next one's data
+// starts.
+//
+// CHANNEL (32-bit slots): short kind, short n;
+//   0 raw: keyCount floats | 1 constant: one float | 2 linear: n span bytes (padded to 4, the first
+//   unused), then the key-0 value and n - 1 rises, one per span. Units: rotation in turns.
+//   Rotation deltas between keys wrap to +-0.5 turn when interpolating; segment 0 isn't interpolated.
+// Soul Reaver's 16-bit channels are in PCM.bt.
+//-------------------------------------------------------------------------------------------------
+
+local uint   g_AnimMask[256]  <hidden=true>; // Per segment: channel bits (rotation 0-2, scale 4-6, translation 8-10)
+local int64  g_AnimSection[8] <hidden=true>; // File offset of each section's channel data
+
+int GetBit(int64 Base, int Bit) { return (ReadUByte(Base + (Bit >> 3)) >> (Bit & 7)) & 1; }
+
+// Channel bit in a segment's mask -> name (bits 3 and 7 are unused).
+string GetChannelName(int Index) {
+    switch (Index) {
+        case 0:  return "Rotation X";
+        case 1:  return "Rotation Y";
+        case 2:  return "Rotation Z";
+        case 4:  return "Scale X";
+        case 5:  return "Scale Y";
+        case 6:  return "Scale Z";
+        case 8:  return "Translation X";
+        case 9:  return "Translation Y";
+        case 10: return "Translation Z";
+    }
+    return Str("Channel %d", Index);
+}
+
+string ReadAnimChannel(int64 At) {
+    local short Kind = ReadShort(At);
+    if (Kind == 0) return "Raw";
+    if (Kind == 1) return Str("Constant %g", ReadFloat(At + 4));
+    if (Kind == 2) return Str("Linear, %d pieces", ReadShort(At + 2));
+    return "?";
+}
+
+typedef struct (int Keys, int channelIndex) {
+    local int cIndex <hidden=true> = channelIndex; // Bit in the segment's mask (see GetChannelName)
+    short Kind  <name="Kind",  comment="0 raw | 1 constant | 2 linear">;
+    short Count <name="Count", comment="Linear: span count">;
+    if (Kind == 0) {
+        float Values[Keys] <name="Values", comment="One per key">;
+    } else if (Kind == 1) {
+        float Value <name="Value">;
+    } else if (Kind == 2) {
+        ubyte Spans[Count] <name="Spans", comment="Keys per piece; the first is unused">;
+        if ((Count + 3) / 4 * 4 > Count) ubyte Padding[(Count + 3) / 4 * 4 - Count] <hidden=true>;
+        float Start <name="Key 0">;
+        if (Count > 1) float Rises[Count - 1] <name="Rises", comment="Change over each span">;
+    }
+} ANIM_CHANNEL <read=ReadAnimChannel(startof(this))>;
+
+// Names are evaluated when 010 shows a field, after the loop that declared it has moved on: a struct keeps its own index and a name function reads it.
+string ChannelName(ANIM_CHANNEL &Channel) { return GetChannelName(Channel.cIndex); }
+
+typedef struct (uint Mask, int Keys, int segmentIndex, int sectionIndex) {
+    local int Index   <hidden=true> = segmentIndex;
+    local int Section <hidden=true> = sectionIndex;
+    local int Bit     <hidden=true>;
+    for (Bit = 0; Bit < 11; Bit++)
+        if ((Mask >> Bit) & 1) ANIM_CHANNEL Channel(Keys, Bit) <name=ChannelName>;
+} ANIM_SEGMENT;
+
+string SegmentName(ANIM_SEGMENT &Segment) { return Str("Segment %d (Section %d)", Segment.Index, Segment.Section); }
+
+struct DRM_ANIMATION;
+string ReadAnimation(DRM_ANIMATION &Animation) {
+    if (Animation.Placeholder) return Str("Placeholder %s", Animation.Name);
+    return Str("ID %d | %u keys every %d | %d segments", Animation.animID, Animation.keyCount, Animation.timePerKey, Animation.Segments);
+}
+
+typedef struct (int SegmentCount, int animIndex, int fileSection) {
+    local int64 Start       <hidden=true> = FTell();
+    local int   Placeholder <hidden=true> = g_Version == 8 && ReadUInt(Start) == 0x0FACE0FF;
+    local int   Segments    <hidden=true> = SegmentCount;
+    local int   Index       <hidden=true> = animIndex;
+    local int   FileSection <hidden=true> = fileSection; // -1 when not a section of its own
+    local int   s           <hidden=true>;
+    local int   b           <hidden=true>;
+    local int   Kind        <hidden=true>;
+    local int   Position    <hidden=true>;
+    local int   Section     <hidden=true>;
+    local int64 MaskStart   <hidden=true>;
+    local ubyte KindBits    <hidden=true>;
+    local int   Run         <hidden=true>;
+    local int   KindCount   <hidden=true>;
+    if (Placeholder) {
+        uint   Magic  <name="Placeholder", format=hex, comment="0x0FACE0FF: a named stand-in, no data">;
+        ushort Unused <hidden=true>;
+        string Name   <name="Name">;
+    } else {
+        if (g_Version == 8) {
+            uint   next        <name="Next", comment="Runtime link, 0 on disk">;
+            int    animID      <name="Animation ID">;
+        } else {
+            ushort animID       <name="Animation ID", comment="= the section header's ID">;
+            short  segmentCount <name="Segment Count">;
+            Segments = segmentCount;
+        }
+        ubyte  sectionCount <name="Section Count">;
+        ubyte  tailTime[3]  <name="Tail Times", comment="Sections 0-2">;
+        ushort keyCount     <name="Key Count">;
+        short  timePerKey   <name="Time Per Key", comment="1/3000 s; 100 = one frame at 30 fps">;
+        int    sectionData[sectionCount] <name="Section Data", comment="Relative to each entry's own position">;
+        for (s = 0; s < sectionCount && s < 8; s++) g_AnimSection[s] = startof(sectionData) + 4 * s + sectionData[s];
+
+        // Channel masks: kinds byte, then 3 bits per segment for each present kind, each run padded to 8 bits.
+        MaskStart = FTell();
+        KindBits  = ReadUByte(MaskStart);
+        Run       = AlignUp(Segments * 3, 8);
+        KindCount = (KindBits & 1) + ((KindBits >> 1) & 1) + ((KindBits >> 2) & 1);
+        ubyte kinds <name="Channel Kinds", format=hex, comment="1 rotation | 2 scale | 4 translation">;
+        if (Run * KindCount > 0) ubyte maskBits[(Run * KindCount) / 8] <name="Channel Masks", format=hex, comment="3 bits (x y z) per segment per kind, LSB first">;
+
+        for (s = 0; s < 256; s++) g_AnimMask[s] = 0;
+        Position = 8;
+        for (Kind = 0; Kind < 3; Kind++) {
+            if (!((KindBits >> Kind) & 1)) continue;
+            for (s = 0; s < Segments && s < 256; s++)
+                for (b = 0; b < 3; b++)
+                    g_AnimMask[s] |= GetBit(MaskStart, Position + 3 * s + b) << (Kind * 4 + b);
+            Position += Run;
+        }
+
+        // Channels, segment by segment through the sections.
+        if (sectionCount > 0) FSeek(g_AnimSection[0]);
+        Section = 0;
+        for (s = 0; s < Segments && s < 256; s++) {
+            while (Section + 1 < sectionCount && FTell() == g_AnimSection[Section + 1]) Section++;
+            if (g_AnimMask[s]) ANIM_SEGMENT Segment(g_AnimMask[s], keyCount, s, Section) <name=SegmentName>;
+        }
+    }
+} DRM_ANIMATION <read=ReadAnimation>;
+
+// Soul Reaver 2 object DRM: section 0's model list leads to a model with the SR2 version.
+int IsSR2ObjectDRM() {
+    if (g_Version != 8 || g_SectionCount == 0) return 0;
+    local int64 ModelList = Resolve(ReadUInt(g_SectionData[0] + 0x0C));
+    if (ReadShort(g_SectionData[0] + 0x08) <= 0 || ModelList < 0) return 0;
+    local int64 FirstModel = Resolve(ReadUInt(ModelList));
+    return FirstModel >= 0 && ReadUInt(FirstModel) == 0x04C2041A;
+}
+
+//-------------------------------------------------------------------------------------------------
+
+struct {
+    uint version      <name="Version", comment="Always 11; The game errors with \"Wrong mkloadob version\" otherwise.">;
+    uint sectionCount <name="Section Count">;
+    if (sectionCount > 0) DRM_SECTION_HEADER SectionHeaders[sectionCount] <optimize=false>;
+    if (PaddingTo(FTell(), 16)) ubyte headerPadding[PaddingTo(FTell(), 16)] <name="Padding">;
+    if (sectionCount > 0) DRM_SECTION Sections[sectionCount] <optimize=false>;
+
+    if (g_Version != 8 && IsObjectDRM()) {
+        FSeek(g_SectionData[0]);
+        DRM_OBJECT Object <comment="Typed view of Section 0.">;
+    }
+
+    local uint  a           <hidden=true>;
+    local int64 AnimList    <hidden=true>;
+    local int   SR2Segments <hidden=true>;
+    if (g_Version == 8) {
+        if (IsSR2ObjectDRM()) {
+            FSeek(g_SectionData[0]);
+            SR2_OBJECT Object <comment="Typed view of Section 0.">;
+
+            AnimList    = Resolve(ReadUInt(g_SectionData[0] + 0x10));
+            SR2Segments = ReadUInt(Resolve(ReadUInt(Resolve(ReadUInt(g_SectionData[0] + 0x0C)))) + 4);
+            for (a = 0; AnimList >= 0 && a < ReadShort(g_SectionData[0] + 0x0A); a++) {
+                if (Resolve(ReadUInt(AnimList + 4 * a)) < 0) continue;
+                FSeek(Resolve(ReadUInt(AnimList + 4 * a)));
+                DRM_ANIMATION Animations(SR2Segments, a, -1);
+            }
+        }
+    } else {
+        for (a = 0; a < g_SectionCount && a < 4096; a++) {
+            if (ReadUShort(8 + 12 * a + 4) != ANIMATION || g_SectionSize[a] == 0) continue;
+            FSeek(g_SectionData[a]);
+            DRM_ANIMATION Animations(0, a, a);
+        }
+    }
+} DRM <name="Legacy of Kain .DRM / .X64.DRM Data RAM File">;
+
+//-------------------------------------------------------------------------------------------------

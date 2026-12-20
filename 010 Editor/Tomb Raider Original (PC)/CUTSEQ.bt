@@ -1,0 +1,96 @@
+//---------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: CUTSEQ.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Tomb Raider IV-V's in-engine cutscene animations
+//  Category: Animation
+// File Mask: CUTSEQ*.BIN
+//  ID Bytes: 28 43 29 20 44 45 4C 21
+//   History:
+//---------------------------------------------------------------------------------
+
+// TR4 Remastered reads cutscene 31 from CUTSEQ_TIMES.BIN (Same format but only that entry filled).
+// The original TR4 shipped the same data compressed as CUTSEQ.PAK; TR5 already used CUTSEQ.BIN.
+
+// 0x800-byte table = 256 {int offset, int size}; entry 0's 8 bytes hold the "(C) DEL!" mark, cutscene n = entry n.
+// A cutscene is read whole into memory; every offset inside it is relative to its start.
+
+// ANIMATION (per actor: Nodes + 1 tracks sets, the camera: 2):
+//   node 0 = position (root offset from the cutscene origin), nodes 1.. = the object's mesh rotations; camera = position, target.
+//   Each node has x / y / z tracks. Value = Key, then every frame adds the next decoded delta (rotations are masked to 10 bits,
+//   1024 = full turn). A track is a bit stream of `bits`-wide signed values (bits from packMethod):
+//     v & 0x20 set   -> (v & 0xF) literal deltas follow (0 = 16), one per frame.
+//     v & 0x10 set   -> repeat the delta after the next value for ((next & 0x1F) | (v & 7) << 5) frames (3 values used).
+//     otherwise      -> repeat the next value for (v & 7) frames (2 values used).
+//   Track bytes = (Length * bits) / 8 + 4 (padding for the 32-bit reads).
+
+LittleEndian();
+#include "../Common.bt"
+
+//---------------------------------------------------------------------------------
+
+typedef struct { 
+    VEC3SS keyStartPositions <name="Key Start Positions">;
+    short  packMethod <name="Pack Method", format=hex, comment="Bits per value: X = (>> 10) & 0xF, Y = (>> 5) & 0xF, Z = & 0xF">;
+    VEC3SS keyLengthValues;
+} NODE_HEADER <read=Str("(%d, %d, %d) | Bits %d/%d/%d", this.keyStartPositions.X, this.keyStartPositions.Y, this.keyStartPositions.Z,
+                        (this.packMethod >> 10) & 15, (this.packMethod >> 5) & 15, this.packMethod & 15)>;
+
+typedef struct (int nodeCount, int actorIndex) {
+    local int Actor <hidden=true> = actorIndex; // -1 is the camera
+    NODE_HEADER Headers[nodeCount];
+    local int n;
+    for (n = 0; n < nodeCount; n++) {
+        struct {
+            local int Node <hidden=true> = n;
+            ubyte X[((Headers[n].xLength * ((Headers[n].packMethod >> 10) & 15)) >> 3) + 4] <name="X Track">;
+            ubyte Y[((Headers[n].yLength * ((Headers[n].packMethod >> 5)  & 15)) >> 3) + 4] <name="Y Track">;
+            ubyte Z[((Headers[n].zLength * ( Headers[n].packMethod        & 15)) >> 3) + 4] <name="Z Track">;
+        } Tracks <name=Str("Node %d Tracks", this.Node)>;
+    }
+} NODE_BLOCK;
+
+typedef struct {
+    int   actorOffset     <name="Data Offset", comment="-1 = No data (TR5: Lara absent)">;
+    short actorObjectSlot <name="Object Slot", comment="Object ID (Actor 0 = Lara)">;
+    short actorMeshCount  <name="Mesh Count",  comment="Tracks = Mesh Count + 1">;
+} ACTOR <read=Str("Object %d | %d Meshes", this.actorObjectSlot, this.actorMeshCount)>;
+
+typedef struct (int64 Start, int Size, int cutsceneIndex) { // NEW_CUTSCENE
+    local int Index <hidden=true> = cutsceneIndex;
+    short actorCount   <name="Actor Count">;
+    short frameCount   <name="Frame Count", comment="30 FPS">;
+    VEC3SI Origin      <comment="World position; actors and camera are relative to it">;
+    int   audioTrack   <name="Audio Track", comment="-1 = none">;
+    int   cameraOffset <name="Camera Offset">;
+    ACTOR Actors[actorCount];
+    local int a;
+    for (a = 0; a < actorCount; a++) {
+        if (Actors[a].Offset < 0) continue;
+        FSeek(Start + Actors[a].Offset);
+        NODE_BLOCK actorAnimation(Actors[a].nodes + 1, a) <name=Str("Actor %d Animation", this.Actor)>;
+    }
+    FSeek(Start + cameraOffset);
+    NODE_BLOCK cameraAnimation(2, -1) <name="Camera Animation", comment="Position, target">;
+    FSeek(Start + Size);
+} CUTSCENE <read=Str("%d Actors | %d Frames", this.actorCount, this.frameCount)>;
+
+//-----------------------------------------------------------------------
+
+struct {
+    struct {
+        int Offset;
+        int Size;
+    } Entries[256] <name="Cutscene Table", read=Str("0x%X | %d bytes", this.Offset, this.Size)>;
+
+    local int n;
+    for (n = 1; n < 256; n++) {
+        if (Entries[n].Size <= 0 || Entries[n].Offset + Entries[n].Size > FileSize()) continue;
+        FSeek(Entries[n].Offset);
+        CUTSCENE Cutscene(Entries[n].Offset, Entries[n].Size, n) <name=Str("Cutscene %d", this.Index)>;
+    }
+} CUTSEQ <name="Tomb Raider IV-V CUTSEQ.BIN Cutscenes">;
+
+//-----------------------------------------------------------------------

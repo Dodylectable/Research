@@ -1,0 +1,303 @@
+//------------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: RMX.bt
+//   Authors: Dodylectable
+//   Version: 1.1
+//   Purpose: Reverse engineering Tomb Raider: Angel of Darkness (Remastered)'s level rooms + nodes
+//  Category: Levels
+// File Mask: *.RMX
+//  ID Bytes: 66 66 66 40
+//   History: 1.0 - Initial version; layouts are tomb6.pdb's *_RAW structs (mapBindRoomFile / mapBindRoom).
+//            1.1 - Header Unknown and the room collision fields checked against every shipped level.
+//------------------------------------------------------------------------------------------
+
+// <LEVEL>.RMX is an entry of DATA\MAPS\<LEVEL>.GMX (see GMX.bt). It holds every room and every placed node.
+// Room geometry is NOT here: it's in the zone modules (<LEVEL>.Z00, .Z01, ... see ZONE.bt), matched by Room.BindHash.
+// Level collision is in <LEVEL>.CLN (CLN.bt); object templates and event groups in <LEVEL>.EVX (EVX.bt), scripts in <LEVEL>.SCX (SCX.bt),
+// cameras in <LEVEL>.CBH (CBH.bt).
+// Node lists used by the shipped levels (incl. cutscenes): 0, 1, 2, 3, 5, 7, 8, 10, 11. Lists 4 (portals: see the room's own Portals),
+// 6, 9 (cameras: see CBH.bt), 12 and 13 are empty everywhere.
+
+// OFFSETS: room offsets are relative to the file; everything inside a room (node lists, a node's nextNode, portals, zones)
+// is relative to that ROOM's record. Node positions are world space (Z up, ~400 units per metre).
+
+// TRANSFORMS (row vectors; the engine's matrix stack pre-multiplies, mathMulMatrices(a, b, d) = b * a):
+//   node / object:  v * Rx * Ry * Rz * T(pos)   (rot in DEGREES, X applied first)
+// An object node draws mesh group MeshN of its zone (ZONE.bt); scenery nodes are bounds only (not drawn).
+
+LittleEndian();
+#include "../Common.bt"
+
+//------------------------------------------------------------------------------------------
+
+typedef enum <int> {
+    NL_OBJ      = 0,
+    NL_LIGHT    = 1,
+    NL_CHARLOC  = 2,
+    NL_TRIGGER  = 3,
+    NL_PORTAL   = 4,
+    NL_WAYPOINT = 5,
+    NL_ACTOR    = 6,
+    NL_WATER    = 7,
+    NL_EMITTER  = 8,
+    NL_CAMERA   = 9,
+    NL_SCENERY  = 10,
+    NL_AUDIO    = 11, // mapNodeTypeNames says "Null"; The nodes are tagMAP_AUDIONODE_RAW (368 bytes)
+} NODE_TYPE;
+
+typedef struct {
+    uint firstNode <name="First Node", comment="Relative to the room record; 0 = empty">;
+    uint lastNode  <name="Last Node">;
+} NODE_HOOK <read=Str("%u -> %u", this.firstNode, this.lastNode)>;
+
+typedef struct { // tagMAP_CONTROL_RAW
+    uint progOffset, Events, eventHandler, thinkTime;
+} MAP_CONTROL;
+
+typedef struct { // tagMAP_BASENODE_LITE_RAW, 112 bytes (lights, scenery, rooms)
+    uint        previousNode <name="Previous Node">;
+    uint        nextNode     <name="Next Node", comment="Relative to the room record">;
+    MAP_CONTROL Control;
+    int         UserPad      <name="User Pad">;
+    uint        listBaseOffset    <name="List Base (Runtime)">;
+    VEC4F       Position;
+    VEC4F       Rotation     <comment="Degrees">;
+    VEC4F       Velocity;
+    VEC4F       Scale;
+    int         Type;
+    uint        Hash         <format=hex>;
+    NODE_TYPE   nodeType     <name="Node Type">;
+    int         nodeFlags    <name="Node Flags", format=hex>;
+} BASENODE_LITE;
+
+typedef struct { // tagMAP_BASENODE_RAW, 352 bytes
+    uint        previousNode <name="Previous Node">;
+    uint        nextNode     <name="Next Node", comment="Relative to the room record">;
+    MAP_CONTROL Control;
+    int         UserPad      <name="User Pad">;
+    uint        listBaseOffset    <name="List Base (Runtime)">;
+    VEC4F       Position;
+    VEC4F       Rotation     <comment="Degrees">;
+    VEC4F       Velocity;
+    VEC4F       Scale;
+    float       Timer;
+    uint        Hash         <format=hex>;
+    NODE_TYPE   nodeType     <name="Node Type">;
+    int         nodeFlags    <name="Node Flags", format=hex>;
+    uint        eventCurrentOffset;
+    int         eventRemainCount;
+    short       Room;
+    short       sourceRoom;
+    uint        scriptHandle      <format=hex>;
+    int         msgHandlersOffset[8];
+    VEC4F       userVector[8];
+    int         userValue[16];
+} BASENODE;
+
+//------------------------------------------------------------------------------------------
+// NODE TYPES
+//------------------------------------------------------------------------------------------
+
+typedef struct { // tagMAP_OBJNODE_RAW, 528 bytes
+    BASENODE Base;
+    uint   octPrevOffset, octNextOffset;
+    int    objectFlags     <name="Object Flags", comment="0x2000000 = Skipped by CalculateObjectsStatic", format=hex>;
+    int    animationActionFlags <format=hex>;
+    ushort MeshN          <name="Mesh Group", comment="Index into the zone's mesh groups">;
+    ushort TemplateKey    <name="Template Key", comment="Index into the level's EVX object templates (EVX.bt); an animated template names a CHR + CAL in the GMX">;
+    ushort eventBindingCount;
+    ushort Strength, InitialStrength, Weight, PuzzleCount;
+    ubyte  RockX, RockY;
+    float  VelScale;
+    uint   aoOffset            <name="Anim Object (Runtime)">;
+    uint   trigOffset;
+    int    drawOverride;
+    ubyte  frameTick, charPad;
+    ushort absDBKey;
+    int    collPhysics;
+    uint   matrixStartOffset;
+    int    elementCount;
+    VEC4F  lightDirection[3];
+    VEC4F  colorMatrix[4];
+} OBJNODE <read=Str("Object | Mesh Group %u | (%.0f, %.0f, %.0f)", this.MeshN, this.Base.Position.X, this.Base.Position.Y, this.Base.Position.Z)>;
+
+typedef struct { // MAP_LIGHTNODE_LITE_RAW, 144 bytes
+    BASENODE_LITE Base;
+    VEC4F Color        <comment="0 -> 255-ish (128 = 1.0)">;
+    VEC2F Radius       <comment="Inner and Outer">;
+    FSkip(8); // Reserved
+} LIGHTNODE <read=Str("Light | RGB (%f, %f, %f) | Radius %f -> %f", this.Color.X, this.Color.Y, this.Color.Z, this.Radius.X, this.Radius.Y)>;
+
+typedef struct { // tagMAP_CHARNODE_RAW, 416 bytes (character locations and actors)
+    BASENODE Base;
+    VEC4F boneTargetPos;
+    int   keyCharacter <name="Key Character", comment="Key in ACTOR.DB (ACTOR.bt): its Resource names CHAR/<Resource>[_HD].CHR, else <resource>.CHR in this level's GMX">;
+    int   w, h;
+    uint  actorOffset;
+    int   scriptHandle;
+    uint  Flags    <format=hex>;
+    float Weight;
+    uint  aoObject, animList;
+    int   defaultLife;
+    uint  dropTarget;
+    int   boneTarget;
+} CHARNODE <read=Str("Character %d | (%.0f, %.0f, %.0f)", this.keyCharacter, this.Base.Position.X, this.Base.Position.Y, this.Base.Position.Z)>;
+
+typedef struct { // tagMAP_TRIGNODE_RAW, 416 bytes
+    BASENODE Base;
+    VEC3F Minimum       <comment="Relative to the node">;
+    int   MinorAxis;
+    VEC3F Maximum;
+    int   TriggerFlags <format=hex>;
+    int   TriggerShape;
+    int   targetCount;
+    uint  BindNodeHash  <format=hex>;
+    uint  ActuatorHash  <format=hex>;
+    uint  BindShapeHash <format=hex>;
+    int   eventBindingCount;
+    int   SecondaryID;
+    uint  bindOffset;
+} TRIGNODE;
+
+typedef struct { // tagMAP_WAYPOINT_RAW, 368 bytes
+    BASENODE Base;
+    int neighbourCount;
+    int neighbour;
+    uint pad[2];
+} WAYPOINT;
+
+typedef struct { // tagMAP_WATERNODE_RAW, 432 bytes
+    BASENODE Base;
+    uint   Hash   <format=hex>;
+    float  Box[6] <comment="Min xyz, max xyz">;
+    int    Color    <format=hex>;
+    int    environmentColor <format=hex>;
+    short  WaterType, Viscosity;
+    float  BlockSize;
+    uint   memOffset;
+    short  WaterFlags;
+    ushort Validate;
+    uint   refOffset;
+    ubyte  Shade, Highlight, Envlight, PerturbType;
+    uint   platformDataOffset;
+    int    eventBindingCount;
+    float  Amplitude, Frequency, Angle;
+} WATERNODE;
+
+typedef struct { // tagMAP_FXNODE_RAW, 416 bytes (emitters)
+    BASENODE base <name="Base">;
+    VEC3F  Minimum    <comment="World space">;
+    int    colorPrimary   <format=hex>;
+    VEC3F  Maximum;
+    int    colorSecondary   <format=hex>;
+    uint   TemplateHash <format=hex>;
+    float  Scale, Rate;
+    short  FxNo;
+    ushort Validate;
+    uint   refOffset;
+    int    CameraFlags;
+    int    eventBindingCount;
+    uint   BindNodeHash <format=hex>;
+} FXNODE;
+
+typedef struct { // tagMAP_SCENERY_RAW, 144 bytes: collision/effect bounds, not drawn
+    BASENODE_LITE Base;
+    VEC3F  Minimum     <comment="World space">;
+    ushort Validate;
+    ushort MeshN;
+    VEC3F  Maximum;
+    uint   refOffset    <comment="Offset of another scenery node (shared bounds)">;
+} SCENERYNODE;
+
+typedef struct { // tagMAP_AUDIONODE_RAW, 368 bytes
+    BASENODE Base;
+    uint AudioID    <format=hex>;
+    uint AudioFlags <format=hex>;
+    uint pad[2];
+} AUDIONODE;
+
+//------------------------------------------------------------------------------------------
+
+typedef struct { // MAP_PORTAL_RAW, 112 bytes
+    uint  Flags    <format=hex>;
+    int   targetCount;
+    int   Targets[9] <comment="Room indices">;
+    int   Orientation;
+    VEC4F Position[4]   <name="Corners">;
+} PORTAL;
+
+// One node list: walk nextNode (room-relative) and lay out each node with its type's struct.
+void NodeList(uint roomStart, uint first, int listIndex) {
+    local uint node = first;
+    while (node != 0) {
+        FSeek(roomStart + node);
+        switch (listIndex) {
+            case NL_OBJ:      OBJNODE     Node; break;
+            case NL_LIGHT:    LIGHTNODE   Node; break;
+            case NL_CHARLOC:
+            case NL_ACTOR:    CHARNODE    Node; break;
+            case NL_TRIGGER:  TRIGNODE    Node; break;
+            case NL_WAYPOINT: WAYPOINT    Node; break;
+            case NL_WATER:    WATERNODE   Node; break;
+            case NL_EMITTER:  FXNODE      Node; break;
+            case NL_SCENERY:  SCENERYNODE Node; break;
+            case NL_AUDIO:    AUDIONODE   Node; break;
+            default:          BASENODE    Node; break;
+        }
+        FSeek(roomStart + node + 4);
+        node = ReadUInt(FTell());
+    }
+}
+
+typedef struct (int roomIndex) { // ROOM_HEADER_RAW_TAG, 368 bytes
+    local int  Index     <hidden=true> = roomIndex;
+    local uint roomStart <hidden=true> = FTell();
+    BASENODE_LITE Node   <name="Node">;
+    VEC4F  Position      <name="Origin", comment="Room geometry (ZONE.bt platform data) is relative to it">;
+    VEC3F  Min           <name="Bounds Minimum">;
+    uint   StripCount     <comment="0 in every shipped RMX (collision is in .CLN)">;
+    VEC3F  Max           <name="Bounds Maximum">;
+    uint   StripIndices   <comment="0 in every shipped RMX">;
+    uint   octreeHeaderOffset, octreeOffset <comment="0 in every shipped RMX">;
+    uint   BindHash      <name="Bind Hash", format=hex, comment="Matches the zone's platform data; DATA\\MESHES\\<BindHash %u>.MSH for the hard-coded HD rooms">;
+    int    BindFlag;
+    uint   platformDataDummyOffset;
+    int    CollStripCount;
+    NODE_HOOK NodeLists[14] <name="Node Lists", comment="Index = NODE_TYPE">;
+    uint   portalsOffset; int portalCount;
+    uint   zonesOffset;   int zoneCount <comment="A room listed in no zone is never resident">;
+    int    Indoor;
+    ushort Reverb;
+    ubyte  CollisionFlipIndex, OriginalCollisionFlipIndex;
+    uint   RoomVisibility <format=hex>, FakeVisibility <format=hex>;
+    int    flipRooms[4];
+    int    isFlipRoom;
+    int    flipRoomCount;
+    int    FlipIndex;
+    uint   platformDataUseOffset, platformDataOriginalOffset;
+    int    RoomFlags <format=hex>;
+
+    local uint after <hidden=true> = FTell();
+    if (zoneCount > 0 && zonesOffset)     { FSeek(roomStart + zonesOffset);   int Zones[zoneCount] <name="Zones">; }
+    if (portalCount > 0 && portalsOffset) { FSeek(roomStart + portalsOffset); PORTAL Portals[portalCount] <name="Portals">; }
+    local int i;
+    for (i = 0; i < 14; i++)
+        if (NodeLists[i].firstNode) struct { local int List <hidden=true> = i; NodeList(roomStart, NodeLists[i].firstNode, i); } Nodes <name=Str("%s nodes", EnumToString((NODE_TYPE)this.List))>;
+    FSeek(after);
+} ROOM <read=Str("Bind Hash 0x%08X | Origin (%.0f, %.0f, %.0f)", this.BindHash, this.Position.X, this.Position.Y, this.Position.Z)>;
+
+//------------------------------------------------------------------------------------------
+
+struct {
+    float Version       <name="Version", comment="3.6">;
+    uint  StartZone     <name="Start Zone">;
+    uint  DefaultReverb <name="Default Reverb">;
+    uint  Unknown       <comment="Never read by the loader; 0 in most levels, leftover exporter memory in the rest">;
+    uint  RoomCount     <name="Room Count">;
+    uint  RoomOffsets[RoomCount] <name="Room Offsets">;
+    local int r;
+    for (r = 0; r < RoomCount; r++) { FSeek(RoomOffsets[r]); ROOM Rooms(r) <name=Str("Room %d", this.Index)>; }
+} RMX <name="Tomb Raider: Angel of Darkness (Remastered) .RMX Rooms">;
+
+//------------------------------------------------------------------------------------------

@@ -1,15 +1,28 @@
-//---------------------------------------------------------------------------------------
+//---------------------------------------------------------------------------------------------
 //--- 010 Editor Binary Template
 //
 //      File: GMX.bt
-//   Authors: Dodylectable, Nakamichi160 (Initial Research)
-//   Version: 1.0
-//   Purpose: Reverse engineering Tomb Raider: Angel of Darkness (Remastered)'s archives
+//   Authors: Dodylectable, Nakamichi680 (Initial Research)
+//   Version: 1.1
+//   Purpose: Reverse engineering Tomb Raider: Angel of Darkness (Remastered)'s level archives
 //  Category: Archives
 // File Mask: *.GMX
 //  ID Bytes: 66 66 66 40
-//   History: 
-//---------------------------------------------------------------------------------------
+//   History:
+//---------------------------------------------------------------------------------------------
+
+// A level (DATA\MAPS\<LEVEL>.GMX) holds the following by entry name:
+//   <LEVEL>.RMX : Rooms + every placed node (lights, objects, characters, triggers, etc.)
+//   <LEVEL>.Z00.: Zone modules: materials/textures, meshes + mesh groups, geometry, fakes, etc.
+//   <LEVEL>.CLN : Collision, <LEVEL>.SCX script, <LEVEL>.EVX event/object templates
+//   plus the level's original CHRs, animation/NODE files and HDER/CPOS/PPOS/MPHB chunks.
+
+// fileNameHash = STRING_GetHashValue(strupr(name)):
+//     h = len; step = (len >> 6) + 1;
+//     for (i = 0, remaining = len; remaining > 0; i++, remaining -= step) h = (((int)h >> 2) + 32 * h + (unsigned char)name[i]) ^ h;
+// The same hash names CHR bones/meshes. Loose DATA\CHAR\<name> files are tried before the GMX.
+
+//---------------------------------------------------------------------------------------------
 
 typedef struct {
     float  Version; // Why a float???? Bruh
@@ -22,17 +35,18 @@ typedef struct {
     uint fileOffset   <name="File Offset", comment="Add 2048 bytes">;
     uint fileSize     <name="File Size">;
     
-    local uint64 currentPosition <hidden=true> = FTell();
-    FSeek(fileOffset + 2048);
+    local uint64 currentPosition  <hidden=true> = FTell();
+    local uint64 actualFileOffset <hidden=true> = fileOffset + 2048;
+    FSeek(actualFileOffset);
     if (fileSize > 0) byte fileData[fileSize] <name="File Data">;
     FSeek(currentPosition);
 } GMX_ENTRY <read=Str("File Name Hash: 0x%X | File Offset: %u | File Size: %u bytes", this.fileNameHash, this.fileOffset + 2048, this.fileSize)>;
 
-//---------------------------------------------------------------------------------------
+//---------------------------------------------------------------------------------------------
 
 struct {
     GMX_HEADER Header;
     if (Header.fileCount > 0) GMX_ENTRY Entries[Header.fileCount] <optimize=false>;
 } GMX <name="Tomb Raider: Angel of Darkness (Remastered) .GMX Archive">;
 
-//---------------------------------------------------------------------------------------
+//---------------------------------------------------------------------------------------------

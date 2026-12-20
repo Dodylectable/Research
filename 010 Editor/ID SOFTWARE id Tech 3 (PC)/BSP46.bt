@@ -1,0 +1,507 @@
+//-------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: BSP46.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering id Software's id Tech 3 (Quake 3) BSP maps
+//  Category: Maps / Levels
+// File Mask: *.bsp
+//  ID Bytes: 49 42 53 50 2E 00 00 00
+//   History:
+//-------------------------------------------------------------------------------
+
+LittleEndian();
+#include "../Common.bt"
+local int i <hidden=true>;
+
+//-------------------------------------------------------------------------------
+// Quake 3 BSP files use the same IBSP magic as Q2 but version 46 (0x2E).
+// This is the biggest structural departure from the BSP29/BSP38 lineage:
+//
+// Key differences from BSP38:
+//  - Version is 46 (0x2E); still "IBSP" magic
+//  - 17 lumps (vs 19 in BSP38) — areas/areaportals removed, new lumps added
+//  - Textures lump stores shader name + surface/contents flags (no WAL ext)
+//  - FACES are typed: polygon (1), patch (2), mesh (3), billboard (4)
+//  - PATCH (Bezier) faces: vertex grid with control points, biquadratic curves
+//  - VERTICES are fat: position + 2x UV (surface + lightmap) + normal + RGBA
+//  - MESHVERTS lump: triangle index offsets relative to each face's first vert
+//  - EFFECTS lump: fog/shader effects referencing specific brushes
+//  - LIGHTMAPS are fixed 128x128 RGB pages (multiple pages packed in lump)
+//  - LIGHTVOLS: 3D grid of ambient+directional lighting for dynamic models
+//  - VISDATA: cluster count + bytes-per-vector + raw bitfield (no PHS)
+//  - ALL index types are int32 (no int16 anywhere in Q3 BSP) — no limits issue
+//  - Nodes/leaves use int[3] for bbox (integer, not float, not short)
+//  - Planes are PAIRED: plane[i] and plane[i^1] are coincident with opposing normals
+//
+// Lump index order (fixed, 17 lumps):
+//   0  ENTITIES     Entity text buffer
+//   1  TEXTURES     Shader name + surface/contents flags (72 bytes each)
+//   2  PLANES       Splitting planes (float normal + float dist, 16 bytes)
+//   3  NODES        BSP tree nodes (all int32)
+//   4  LEAFS        BSP tree leaves (all int32)
+//   5  LEAFFACES    Per-leaf face indices (int32)
+//   6  LEAFBRUSHES  Per-leaf brush indices (int32)
+//   7  MODELS       Inline brush models (float bbox + int face/brush refs)
+//   8  BRUSHES      Convex brush definitions
+//   9  BRUSHSIDES   Brush face planes + texture references
+//  10  VERTICES     Fat vertex array (44 bytes each)
+//  11  MESHVERTS    Triangle vertex index offsets
+//  12  EFFECTS      Volumetric shader effects (fog etc.)
+//  13  FACES        Typed surface geometry (polygon/patch/mesh/billboard)
+//  14  LIGHTMAPS    Fixed 128x128 RGB pages
+//  15  LIGHTVOLS    3D ambient/directional light grid for dynamic objects
+//  16  VISDATA      PVS cluster visibility bitfields
+//
+// Struct size reference:
+//   Texture    = 72  bytes
+//   Plane      = 16  bytes
+//   Node       = 36  bytes
+//   Leaf       = 48  bytes
+//   LeafFace   = 4   bytes
+//   LeafBrush  = 4   bytes
+//   Model      = 40  bytes
+//   Brush      = 12  bytes
+//   BrushSide  = 8   bytes
+//   Vertex     = 44  bytes
+//   MeshVert   = 4   bytes
+//   Effect     = 72  bytes
+//   Face       = 104 bytes
+//   Lightmap   = 49152 bytes (128*128*3)
+//   LightVol   = 8   bytes
+//-------------------------------------------------------------------------------
+
+//-------------------------------------------------------------------------------
+// Lump Directory
+//-------------------------------------------------------------------------------
+
+typedef enum <int> {
+    LUMP_ENTITIES    = 0,
+    LUMP_TEXTURES    = 1,
+    LUMP_PLANES      = 2,
+    LUMP_NODES       = 3,
+    LUMP_LEAFS       = 4,
+    LUMP_LEAFFACES   = 5,
+    LUMP_LEAFBRUSHES = 6,
+    LUMP_MODELS      = 7,
+    LUMP_BRUSHES     = 8,
+    LUMP_BRUSHSIDES  = 9,
+    LUMP_VERTICES    = 10,
+    LUMP_MESHVERTS   = 11,
+    LUMP_EFFECTS     = 12,
+    LUMP_FACES       = 13,
+    LUMP_LIGHTMAPS   = 14,
+    LUMP_LIGHTVOLS   = 15,
+    LUMP_VISDATA     = 16
+} BSP46_LUMP_ID;
+
+typedef struct {
+    uint Offset <name="Offset", comment="Byte offset from file start. Must be multiple of 4.">;
+    uint Length <name="Length", comment="Byte length of lump. Must be multiple of 4.">;
+} BSP46_LUMPENTRY <read=Str("Offset: %u | Length: %u", this.Offset, this.Length)>;
+
+//-------------------------------------------------------------------------------
+// File Header
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    char Magic[4]           <name="Magic",   comment="Must be 'IBSP'">;
+    uint Version            <name="Version", comment="Must be 46 (0x2E) for Quake 3">;
+    BSP46_LUMPENTRY Lumps[17] <name="Lump Directory">;
+} BSP46_HEADER;
+
+//-------------------------------------------------------------------------------
+// Texture (LUMP 1)
+// Q3 calls these "textures" but they're really shader references — the name
+// is a shader path (no extension). The engine looks up the shader in .shader
+// files; if not found, it tries to load the file directly as an image.
+//-------------------------------------------------------------------------------
+
+// Surface flags (texture.flags) — bitfield, controls rendering behavior
+typedef enum <int> {
+    SURF_NODAMAGE    = 0x001,   // No falling damage when landing here
+    SURF_SLICK       = 0x002,   // Reduced friction
+    SURF_SKY         = 0x004,   // Sky shader (draws skybox)
+    SURF_LADDER      = 0x008,
+    SURF_NOIMPACT    = 0x010,   // No bullet marks or impact effects
+    SURF_NOMARKS     = 0x020,   // No permanent decals
+    SURF_FLESH       = 0x040,   // Plays flesh impact sounds
+    SURF_NODRAW      = 0x080,   // Invisible (clip-only surface)
+    SURF_HINT        = 0x100,   // BSP hint surface
+    SURF_SKIP        = 0x200,   // Completely ignored by BSP compiler
+    SURF_NOLIGHTMAP  = 0x400,   // No lightmap calculated
+    SURF_POINTLIGHT  = 0x800,   // Vertex-lit only
+    SURF_METALSTEPS  = 0x1000,
+    SURF_NOSTEPS     = 0x2000,
+    SURF_NONSOLID    = 0x4000,  // Does not clip entities
+    SURF_LIGHTFILTER = 0x8000,  // Filters lightmap across surface
+    SURF_ALPHASHADOW = 0x10000, // Alpha-tested shadow
+    SURF_NODLIGHT    = 0x20000  // No dynamic lighting
+} BSP46_SURF_FLAGS;
+
+// Contents flags (texture.contents) — what the brush volume contains
+typedef enum <int> {
+    CONT_SOLID         = 0x1,
+    CONT_LAVA          = 0x8,
+    CONT_SLIME         = 0x10,
+    CONT_WATER         = 0x20,
+    CONT_FOG           = 0x40,
+    CONT_NOTTEAM1      = 0x80,
+    CONT_NOTTEAM2      = 0x100,
+    CONT_NOBOTCLIP     = 0x200,
+    CONT_AREAPORTAL    = 0x8000,
+    CONT_PLAYERCLIP    = 0x10000,
+    CONT_MONSTERCLIP   = 0x20000,
+    CONT_TELEPORTER    = 0x40000,
+    CONT_JUMPPAD       = 0x80000,
+    CONT_CLUSTERPORTAL = 0x100000,
+    CONT_DONOTENTER    = 0x200000,
+    CONT_BOTCLIP       = 0x400000,
+    CONT_MOVER         = 0x800000,
+    CONT_ORIGIN        = 0x1000000,
+    CONT_BODY          = 0x2000000,
+    CONT_CORPSE        = 0x4000000,
+    CONT_DETAIL        = 0x8000000,
+    CONT_STRUCTURAL    = 0x10000000,
+    CONT_TRANSLUCENT   = 0x20000000,
+    CONT_TRIGGER       = 0x40000000,
+    CONT_NODROP        = 0x80000000
+} BSP46_CONT_FLAGS;
+
+typedef struct {
+    char textureName[64]      <name="Shader Name", comment="Shader path, no extension, e.g. 'textures/base_floor/tech01'">;
+    BSP46_SURF_FLAGS Flags    <name="Surface Flags">;
+    BSP46_CONT_FLAGS Contents <name="Contents Flags">;
+} BSP46_TEXTURE <read=textureName>;
+
+//-------------------------------------------------------------------------------
+// Plane (LUMP 2)
+// Q3 planes are 16 bytes: float[3] normal + float dist. No type field.
+// IMPORTANT: Planes come in coincident pairs. Plane[i] and plane[i^1] are
+// the same plane with opposite normals. The BSP compiler always emits pairs.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    VEC3F Normal   <name="Normal",   comment="(A,B,C) — unit normal vector">;
+    float Distance <name="Distance", comment="D — distance from origin along normal">;
+} BSP46_PLANE <read=Str("Normal: (%.2f %.2f %.2f) | Distance: %.2f", this.Normal.X, this.Normal.Y, this.Normal.Z, this.Distance)>;
+
+//-------------------------------------------------------------------------------
+// Node (LUMP 3)
+// All-int32 version of BSP nodes. Bounding boxes are integer (not short, not
+// float). Children: negative values = -(leaf+1), same encoding as Q1/Q2.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    uint planeIndex <name="Plane Index">;
+    VEC2SI Children <comment="Pos=node, neg=-(leaf+1)">;
+    VEC3SI bboxMin  <name="Bounding Box Minimum",   comment="Integer AABB minimum">;
+    VEC3SI bboxMax  <name="Bounding Box Maximum">;
+} BSP46_NODE;
+
+//-------------------------------------------------------------------------------
+// Leaf (LUMP 4)
+// Q3 leaves are all-int32. cluster indexes into visdata. area is for
+// areaportal (encoded in the entity string, not a separate lump like Q2).
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    int cluster        <name="Cluster", comment="Visdata cluster index; -1 = outside map / invalid">;
+    int area           <name="Area",    comment="Areaportal area (encoded in entities, not lump)">;
+    VEC3SI bboxMin     <name="Bounding Box Minimum">;
+    VEC3SI bboxMax     <name="Bounding Box Maximum">;
+    int firstLeafFace  <name="First Leaf Face", comment="Index into leaffaces lump">;
+    int numLeafFaces   <name="Leaf Face Count">;
+    int firstLeafBrush <name="First Leaf Brush", comment="Index into leafbrushes lump">;
+    int numLeafBrushes <name="Leaf Brush Count">;
+} BSP46_LEAF;
+
+//-------------------------------------------------------------------------------
+// Model (LUMP 7)
+// Same concept as Q1/Q2: model 0 = world, 1..N = movable entities.
+// Bbox is float (not short or int). No headNode array — Q3 has one BSP per model.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    VEC3F bboxMIin   <name="Bounding Box Minimum">;
+    VEC3F bboxMax    <name="Bounding Box Maximum">;
+    int   face       <name="First Face">;
+    int   faceCount  <name="Face Count">;
+    int   brush      <name="First Brush">;
+    int   brushCount <name="Brush Count">;
+} BSP46_MODEL;
+
+//-------------------------------------------------------------------------------
+// Brush (LUMP 8)
+// Like Q2: convex polyhedra for collision. References a texture for contents.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    int brushside      <name="First Brush Side", comment="Index into brushsides lump">;
+    int brushSideCount <name="Brush Side Count">;
+    int textureIndex   <name="Texture Index",    comment="Texture index for content flags">;
+} BSP46_BRUSH;
+
+//-------------------------------------------------------------------------------
+// BrushSide (LUMP 9)
+// Q3 brushsides are 8 bytes (both fields int32, vs Q2's uint16+int16).
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    int planeIndex   <name="Plane Index">;
+    int textureIndex <name="Texture Index">;
+} BSP46_BRUSHSIDE;
+
+//-------------------------------------------------------------------------------
+// Vertex (LUMP 10)
+// Q3 vertices are "fat" — they carry everything needed for rendering directly:
+// position, two UV sets (surface texture + lightmap), normal, and RGBA color.
+// This is 44 bytes per vertex.
+//
+// texcoord[0] = surface texture UV
+// texcoord[1] = lightmap UV (position within the 128x128 lightmap page)
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    VEC3F Positions;
+    VEC4F UVs <comment="First pair is Surface UV, Second is Lightmap UV">;
+    VEC3F Normals;
+    COLOR_RGBA vertexColor;
+} BSP46_VERTEX;
+
+//-------------------------------------------------------------------------------
+// Effect (LUMP 12)
+// References a volumetric shader (fog, etc.) and the brush that generated it.
+// The unknown field is always 5 except in one case in q3dm8 where it's -1.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    char effectName[64]  <name="Effect Shader", comment="Shader path for this volumetric effect">;
+    int  brush           <name="Brush Index",   comment="Brush that encloses this effect volume">;
+    int  Unknown         <name="Unknown",       comment="Always 5; -1 in one edge case in q3dm8">;
+} BSP46_EFFECT <read=effectName>;
+
+//-------------------------------------------------------------------------------
+// Face (LUMP 13) — the most complex struct in the format
+// Faces are typed: 1=polygon, 2=patch (Bezier), 3=mesh, 4=billboard.
+//
+// - Polygon: vertex+vertexCount define the polygon ring; meshverts give triangulation
+// - Patch:   vertex+vertexCount define a 2D control point grid (size[0] x size[1]);
+//            biquadratic Bezier patches are 3x3 sub-grids within this grid.
+//            Adjacent patches share 3 control points along their shared edge.
+// - Mesh:    meshverts+n_meshverts define independent triangles (no vertex loop)
+// - Billboard: single vertex defines sprite position
+//
+// Lightmap data for a face is a sub-rectangle [lm_start..lm_start+lm_size] within
+// a 128x128 lightmap page indexed by lm_index.
+//-------------------------------------------------------------------------------
+
+typedef enum <int> {
+    FACETYPE_POLYGON   = 1,
+    FACETYPE_PATCH     = 2,
+    FACETYPE_MESH      = 3,
+    FACETYPE_BILLBOARD = 4
+} BSP46_FACE_TYPE;
+
+typedef struct {
+    int  textureIndex        <name="Texture Index">;
+    int  effectIndex         <name="Effect Index",     comment="Index into effects lump; -1 = no effect">;
+    BSP46_FACE_TYPE faceType <name="Face Type",        comment="1=polygon 2=patch 3=mesh 4=billboard">;
+    int  Vertex              <name="First Vertex",     comment="Index into vertices lump">;
+    int  vertexCount         <name="Vertex Count">;
+    int  meshVertex          <name="First MeshVert",   comment="Index into meshverts lump">;
+    int  meshVertexCount     <name="MeshVert Count">;
+    int  lightMapIndex       <name="Lightmap Index",   comment="Index into lightmap pages; -1 = no lightmap">;
+    int  lightMapStart[2]    <name="Lightmap Start",   comment="Top-left corner of face's lightmap rect in the page">;
+    int  lightMapSize[2]     <name="Lightmap Size",    comment="Size of face's lightmap rect in the page">;
+    VEC3F lightMapOrigin     <name="Lightmap Origin",  comment="World-space origin of lightmap (type 1 only)">;
+    VEC3F lightmapVectors[2] <name="Lightmap Vectors", comment="World-space lightmap S/T unit vectors (type 1 only)">;
+    VEC3F normal[3]          <name="Normal",           comment="Surface normal">;
+    // For patch faces: size[0]*size[1] = vertexCount (control point grid dimensions)
+    int  patchSize[2]        <name="Patch Size",       comment="Control grid dimensions for patch faces; unused otherwise">;
+} BSP46_FACE <read=FaceRead>;
+
+string FaceRead(BSP46_FACE &f) {
+    string s;
+    switch (f.type) {
+        case FACETYPE_POLYGON:   SPrintf(s, "Polygon tex=%d verts=%d", f.textureIndex, f.vertexCount); break;
+        case FACETYPE_PATCH:     SPrintf(s, "Patch   tex=%d grid=%dx%d", f.textureIndex, f.patchSize[0], f.patchSize[1]); break;
+        case FACETYPE_MESH:      SPrintf(s, "Mesh    tex=%d verts=%d", f.textureIndex, f.vertexCount); break;
+        case FACETYPE_BILLBOARD: SPrintf(s, "Billboard tex=%d", f.textureIndex); break;
+        default:                 SPrintf(s, "Unknown type %d", f.faceType); break;
+    }
+    return s;
+}
+
+//-------------------------------------------------------------------------------
+// Lightmap (LUMP 14)
+// Unlike Q2 where lightmaps are variable-size and offset-addressed, Q3 uses
+// fixed 128x128 RGB pages. Each page is exactly 128*128*3 = 49152 bytes.
+// Faces reference pages by index (lm_index) and sub-rectangle (lm_start/size).
+//-------------------------------------------------------------------------------
+
+typedef struct { ubyte map[128 * 128 * 3] <name="Lightmap RGB", comment="128x128 RGB24 lightmap page", optimize=false>; } BSP46_LIGHTMAP;
+
+//-------------------------------------------------------------------------------
+// LightVol (LUMP 15)
+// A 3D grid of lighting samples used to illuminate dynamic objects (weapons,
+// players, etc.) without lightmapping them. The grid cell size is:
+//   X/Y: 64 units,  Z: 128 units.
+// Grid dimensions: nx = floor(maxs[0]/64) - ceil(mins[0]/64) + 1  (and similar)
+// where mins/maxs come from models[0] (world model bounding box).
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    COLOR_RGB ambientColor     <name="Ambient Color",     comment="Ambient contribution">;
+    COLOR_RGB directionalColor <name="Directional Color", comment="Directional (sun/lamp) contribution">;
+    ubyte lightDirection[2] <name="Light Direction",   comment="[0]=phi (zenith angle), [1]=theta (azimuth), in units of 2pi/255">;
+} BSP46_LIGHTVOL;
+
+//-------------------------------------------------------------------------------
+// Visdata (LUMP 16)
+// Q3 simplifies Q2's PVS/PHS structure: just cluster count, bytes-per-vector,
+// and the raw bitfield. No PHS. Cluster X is visible from cluster Y if:
+//   (vecs[X * sz_vecs + Y/8] >> (Y%8)) & 1
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    int  clusterCount  <name="Cluster Count",      comment="Total number of clusters">;
+    int  vectorByteCount <name="Bytes Per Vector",   comment="Bytes per PVS bit vector (ceil(n_vecs/8))">;
+    local int visSize = clusterCount * vectorByteCount;
+    ubyte vecs[visSize] <name="Vis Vectors", comment="PVS bitfields: bit Y of vector X = cluster Y visible from X">;
+} BSP46_VISDATA <name="Vis Data">;
+
+//-------------------------------------------------------------------------------
+// Main Parse
+//-------------------------------------------------------------------------------
+struct {
+    BSP46_HEADER header <name="Header">;
+
+    // Validate magic and version
+    if (header.Magic   != "IBSP") Warning("WARNING: Magic is not IBSP. This may not be a valid BSP map file!");
+    if (header.Version != 46)     Warning("WARNING: Version is %u; Expected 46 for BSP46 (Quake 3)!", header.Version);
+
+    // --- Lump 0: Entities ---
+    if (header.Lumps[0].Length > 0) {
+        FSeek(header.Lumps[0].Offset);
+        string entityData <name="Entity Data", comment="Plain-text entity definitions (not null-terminated; length from lump dir)">;
+    }
+
+    // --- Lump 1: Textures ---
+    if (header.Lumps[1].Length > 0) {
+        FSeek(header.Lumps[1].Offset);
+        local int textureCount = header.Lumps[1].Length / 72;
+        BSP46_TEXTURE textures[textureCount] <name="Textures", optimize=true>;
+    }
+
+    // --- Lump 2: Planes ---
+    if (header.Lumps[2].Length > 0) {
+        FSeek(header.Lumps[2].Offset);
+        local int planeCount = header.Lumps[2].Length / 16;
+        BSP46_PLANE planes[planeCount] <name="Planes", optimize=true>;
+    }
+
+    // --- Lump 3: Nodes ---
+    if (header.Lumps[3].Length > 0) {
+        FSeek(header.Lumps[3].Offset);
+        local int nodeCount = header.Lumps[3].Length / 36;
+        BSP46_NODE nodes[nodeCount] <name="Nodes", optimize=true>;
+    }
+
+    // --- Lump 4: Leafs ---
+    if (header.Lumps[4].Length > 0) {
+        FSeek(header.Lumps[4].Offset);
+        local int leafCount = header.Lumps[4].Length / 48;
+        BSP46_LEAF leafs[leafCount] <name="Leafs", optimize=true>;
+    }
+
+    // --- Lump 5: Leaf Faces ---
+    if (header.Lumps[5].Length > 0) {
+        FSeek(header.Lumps[5].Offset);
+        local int leafFaceCount = header.Lumps[5].Length / 4;
+        int leafFaces[leafFaceCount] <name="Leaf Faces", optimize=true>;
+    }
+
+    // --- Lump 6: Leaf Brushes ---
+    if (header.Lumps[6].Length > 0) {
+        FSeek(header.Lumps[6].Offset);
+        local int leafBrushCount = header.Lumps[6].Length / 4;
+        int leafBrushes[leafBrushCount] <name="Leaf Brushes", optimize=true>;
+    }
+
+    // --- Lump 7: Models ---
+    if (header.Lumps[7].Length > 0) {
+        FSeek(header.Lumps[7].Offset);
+        local int modelCount = header.Lumps[7].Length / 40;
+        BSP46_MODEL models[modelCount] <name="Models", optimize=true>;
+    }
+
+    // --- Lump 8: Brushes ---
+    if (header.Lumps[8].Length > 0) {
+        FSeek(header.Lumps[8].Offset);
+        local int brushCount = header.Lumps[8].Length / 12;
+        BSP46_BRUSH brushes[brushCount] <name="Brushes", optimize=true>;
+    }
+
+    // --- Lump 9: BrushSides ---
+    if (header.Lumps[9].Length > 0) {
+        FSeek(header.Lumps[9].Offset);
+        local int brushSideCount = header.Lumps[9].Length / 8;
+        BSP46_BRUSHSIDE brushSides[brushSideCount] <name="Brush Sides", optimize=true>;
+    }
+
+    // --- Lump 10: vertices ---
+    if (header.Lumps[10].Length > 0) {
+        FSeek(header.Lumps[10].Offset);
+        local int vertexCount = header.Lumps[10].Length / 44;
+        BSP46_VERTEX Vertices[vertexCount] <optimize=true>;
+    }
+
+    // --- Lump 11: MeshVerts ---
+    // Simple int32 array of vertex offsets. Every 3 consecutive entries = 1 triangle.
+    if (header.Lumps[11].Length > 0) {
+        FSeek(header.Lumps[11].Offset);
+        local int meshVertCount = header.Lumps[11].Length / 4;
+        int meshVerts[meshVertCount] <name="Mesh Verts", optimize=true, comment="Triangle vertex offsets (relative to face's first vertex)">;
+    }
+
+    // --- Lump 12: Effects ---
+    if (header.Lumps[12].Length > 0) {
+        FSeek(header.Lumps[12].Offset);
+        local int effectCount = header.Lumps[12].Length / 72;
+        BSP46_EFFECT effects[effectCount] <name="Effects", optimize=true>;
+    }
+
+    // --- Lump 13: Faces ---
+    if (header.Lumps[13].Length > 0) {
+        FSeek(header.Lumps[13].Offset);
+        local int faceCount = header.Lumps[13].Length / 104;
+        BSP46_FACE faces[faceCount] <name="Faces", optimize=true>;
+    }
+
+    // --- Lump 14: Lightmaps ---
+    // Each lightmap is exactly 128*128*3 = 49152 bytes. Count = lumpLen / 49152.
+    // NOTE: optimize=false is required here because BSP46_LIGHTMAP is not a POD
+    // type (nested array). optimize=true with non-POD causes 010 Editor to crash.
+    if (header.Lumps[14].Length > 0) {
+        FSeek(header.Lumps[14].Offset);
+        local int lightmapCount = header.Lumps[14].Length / 49152;
+        BSP46_LIGHTMAP lightmaps[lightmapCount] <name="Lightmaps", optimize=false>;
+    }
+
+    // --- Lump 15: LightVols ---
+    if (header.Lumps[15].Length > 0) {
+        FSeek(header.Lumps[15].Offset);
+        local int lightVolCount = header.Lumps[15].Length / 8;
+        BSP46_LIGHTVOL lightVols[lightVolCount] <name="Light Vols", optimize=true>;
+    }
+
+    // --- Lump 16: Visdata ---
+    if (header.Lumps[16].Length > 0) {
+        FSeek(header.Lumps[16].Offset);
+        BSP46_VISDATA visData <name="Vis Data">;
+    }
+} BSP_46 <name="id Software id Tech 3 .BSP Version 46 Map">;
+
+//-------------------------------------------------------------------------------

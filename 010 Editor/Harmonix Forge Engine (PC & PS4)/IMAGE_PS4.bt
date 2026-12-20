@@ -46,49 +46,49 @@ typedef struct {
     uint Version <comment="Always 6">;
     PLATFORM_SUBTYPE Platform;
 
-    uint Constant_008 <comment="One">;
-    uint Constant_00C <comment="One">;
-    uint Constant_010 <comment="Zero">;
+    uint Constant_008 <comment="1">;
+    uint Constant_00C <comment="1">;
+    uint Constant_010 <comment="0">;
     
     uint Variable_014 <comment="3 when it's a BC5 image | 0 if BC1 or BC3 | 6 if it's a PBR BC5 image">; // Some flag? The PBR images have some alpha related flag to them
 
-    uint Constant_018 <comment="Zero">;
-    uint Constant_01C <comment="Zero">;
-    uint Constant_020 <comment="Zero">;
-    uint Constant_024 <comment="Zero">;
-    uint Constant_028 <comment="Zero">;
-    uint Constant_02C <comment="Zero">;
-    uint Constant_030 <comment="Zero">;
-    uint Constant_034 <comment="Zero">;
-    uint Constant_038 <comment="Zero">;
-    uint Constant_03C <comment="Zero">;
-    uint Constant_040 <comment="Zero">;
+    uint Constant_018 <comment="0">;
+    uint Constant_01C <comment="0">;
+    uint Constant_020 <comment="0">;
+    uint Constant_024 <comment="0">;
+    uint Constant_028 <comment="0">;
+    uint Constant_02C <comment="0">;
+    uint Constant_030 <comment="0">;
+    uint Constant_034 <comment="0">;
+    uint Constant_038 <comment="0">;
+    uint Constant_03C <comment="0">;
+    uint Constant_040 <comment="0">;
 
     uint Variable_044 <comment="3 when it's a BC5 image | 0 if BC1 or BC3 | 6 if it's a PBR BC5 image">; // Some flag? The PBR images have some alpha related flag to them
     uint Variable_048 <comment="3 when it's BC3 image | 0 if BC5 | 1 if BC1">;
     uint Variable_04C <comment="1 when it's a BC5 or BC1 image | 3 if BC3">;
 
-    uint Constant_050 <comment="Zero">;
+    uint Constant_050 <comment="0">;
 
     uint Variable_054 <comment="1 when it's a BC5 image | 2 if BC1 or BC3">;
 
-    uint Constant_058 <comment="Two">;
-    uint Constant_05C <comment="Two">;
-    uint Constant_060 <comment="Zero">;
-    uint Constant_064 <comment="Zero">;
+    uint Constant_058 <comment="2">;
+    uint Constant_05C <comment="2">;
+    uint Constant_060 <comment="0">;
+    uint Constant_064 <comment="0">;
 
     IMAGE_DIMENSION_TYPE imageDimensionType <name="Image Dimension Type">;
 
-    uint Constant_06C <comment="Zero">;
+    uint Constant_06C <comment="0">;
 
     uint mipFilterFlags <name="Mip Map Filter Flags", comment="7 in observed samples, seems to be constant">;
 
-    uint Constant_074 <comment="Zero">;
+    uint Constant_074 <comment="0">;
 
     IMAGE_FORMAT_PS4 imageFormat <name="Image Format">;
 
-    uint Constant_07C <comment="Zero">;
-    uint Constant_080 <comment="Zero">;
+    uint Constant_07C <comment="0">;
+    uint Constant_080 <comment="0">;
 
     uint mipMapCount <name="Mip Map Count">;
     IMAGE_PS4_MIP_ENTRY mipsMetadata[mipMapCount] <name="Mip Maps Metadata", optimize=false>;

@@ -1,0 +1,1146 @@
+//--------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: CAFF.bt
+//   Authors: Dodylectable, kholdfuzion
+//   Version: 2.1
+//   Purpose: Reverse engineering Perfect Dark Zero's CAFF packages
+//  Category: Archives
+// File Mask: *.pkg
+//  ID Bytes: 43 41 46 46 | 32 38 2E 30 31 2E 30 35 2E 30 30 33 31 00
+//   History:
+//--------------------------------------------------------------------
+
+// pdz\ASSETS\PackageData\<id>.pkg. Shipping packages are one ZLib stream so inflate them first.
+
+// CONTAINER:
+//   Header: +0x14 is a hash of the header itself: The ELF/PJW hash of the 0x180 bytes with +0x14 zeroed over signed chars (h = (h << 4) + c; g = h & 0xF0000000; if g: h ^= (g >> 24) | g).
+//           The game refuses the package on a bad magic (1), version (2) or hash (3).
+//   Pools back to back: .data then .gpu and .stream when present. Pool sizes are in the header.
+//   header + dataSize: the tables, still inside the .data pool:
+//       uint name buffer size, uint name offsets[assets], names, sections (14 bytes), byteswap groups (12 bytes, none ship), byteswaps (4 bytes, none ship), relocation groups (12 bytes), relocations (uint), extra records (16 bytes, header +0x30; the loader doesn't read them).
+
+//   A section is one asset's slice of one pool. Every index in the tables is 1-based.
+//   Relocation group {source section, destination section, count}: for each of its offsets the loader adds the destination section's address to the uint at source + offset so a stored pointer is an offset into the destination section and a slot with no relocation is a null pointer.
+//   Groups are sorted by source section and each group's offsets ascend which is what the lookup below relies on.
+//   Pool +0x0C: 1-based section of the shared "pool" asset (node type names, vertex declarations, vertex shader microcode, the Maya script text the exporter left behind).
+
+// ASSETS:
+// The type name of each asset's .data section picks the handler:
+// texture, bumpmap, hits, rendergraph, visibility, animation, hkhits, text, DarkXUI, DarkXUIFont, xml,
+// darkcharacter, bboxhits, darkbackground, glass, aipads, AudioEffects, darkanim, physics, darktextfile,
+// darkhkhits, darkpackage. Shipped: texture, darkanim, animation, rendergraph, darkcharacter, bboxhits, hkhits,
+// DarkXUI, darkpackage, darkbackground, glass, aipads, plus the pool asset.
+
+// RENDERGRAPH:
+// A scene graph of "nd" nodes. Header points at an array of root nodes and every node starts with a header: type name (into the pool asset), first child, next sibling, parent and the runtime fills.
+// The game's init walk visits a node, its children then its siblings and calls each node's init slot; Drawing walks the same order.
+// Geometry comes out of the nesting: ndSkeleton (joints) > ndMtxArray (matrices from joints) > ndShader2 > ndShaderParam2 > ndVertexBuffer2 > [ndRigidSkinIdx (bone palette)] > ndPushBuffer (draws)
+
+//   - ndVertexBuffer2: stream records + one vertex declaration per shader pass (D3DVERTEXELEMENT9)
+//                      SHORT4 positions are multiplied by the declaration's c:posscale (+0x34) and SHORT2 texture coordinates by c:uvscale (+0x38). FLOAT3 positions are already in model units (about centimeters).
+
+//   - ndPushBuffer: Per draw a D3DPRIMITIVETYPE (4 list, 5 fan, 6 strip)
+//                   A primitive count and the number of vertices it uses plus 16- or 32-bit indices (+0x49).
+//                   Index count = 3n (list), n + 2 (strip, fan).
+
+//   - Skinning: BLENDINDICES (SHORT4) / 3 = shader bone slot; The parent ndRigidSkinIdx maps slot -> ndMtxArray entry
+//               That entry's ushort is the joint of the ancestor ndSkeleton.
+//               BLENDWEIGHT (UBYTE4N) lanes pair lane for lane with BLENDINDICES, x being the LOW byte of the big-endian dword (byte 3).
+
+//   - Skeletons: ndSkeleton nodes inside the character / prop rendergraphs
+//                Joint names are in the rendergraph's name table (header +0x2C, entry index = joint index).
+// Xenon packs DEC3N / UBYTE4N with x in the low bits of the big-endian dword (Common.bt's DEC3N does this).
+
+BigEndian();
+#include "../Common.bt"
+
+//--------------------------------------------------------------------
+// Global Toggles
+//--------------------------------------------------------------------
+// A package can hold millions of vertices and one 010 variable per vertex field runs 010 out of memory so a full parse only declares the container, the asset headers, the node trees and the skeletons.
+// To see one model's vertices and indices set ONLY_ASSET to its asset index (The "#n" in the section labels) and run the template again.
+local int  ONLY_ASSET            <hidden=true> = -1;    // Asset index whose geometry is decoded; -1 = none.
+local int  WALK_RENDERGRAPHS     <hidden=true> = 1;     // Walk each rendergraph's node tree (typed nodes, joints).
+local int  DECODE_VERTICES       <hidden=true> = 1;     // ONLY_ASSET's vertices, one struct per vertex.
+local int  DECODE_INDICES        <hidden=true> = 1;     // ONLY_ASSET's indices, one array per draw.
+local uint MAX_VERTICES          <hidden=true> = 16384; // Per stream; larger streams show their records only.
+local uint MAX_NODES             <hidden=true> = 20000; // Per rendergraph (levels reach ~12,500).
+local int  DECODE_TEXTURE_PIXELS <hidden=true> = 0;     // Declare the tiled base mip of each texture.
+local int  WALK_STREAMS          <hidden=true> = 0;     // One struct per .stream command (hundreds of thousands).
+local int  g_decodeGeometry      <hidden=true> = 0;     // Set per rendergraph: Is it ONLY_ASSET?
+
+//--------------------------------------------------------------------
+// Enumerations
+//--------------------------------------------------------------------
+typedef enum <ubyte> {
+    SECTION_DATA   = 1, // .data   | Structures relocated
+    SECTION_GPU    = 2, // .gpu    | Vertex, index and texture data
+    SECTION_STREAM = 3  // .stream | Precompiled command data
+} SECTION_TYPE;
+
+typedef enum <uint> {
+    TEX_2D    = 0,
+    TEX_1D    = 2,
+    TEX_CUBE  = 3,
+    TEX_ARRAY = 4, // The texture handler loops over the slices each aligned to 4096 bytes
+    TEX_3D    = 5
+} TEXTURE_TYPE;
+
+// Xenon D3DFORMAT is a packed 32-bit bitfield (GPUTEXTUREFORMAT = value & 0x3F).
+typedef enum <uint> {
+    FMT_L8           = 0x28000102, // &3F = 0x02
+    FMT_A8R8G8B8_LIN = 0x0800014A, // &3F = 0x0A
+    FMT_DXT1         = 0x1A200152, // &3F = 0x12 |  8 bytes / 4x4 block
+    FMT_DXT2_3       = 0x1A200153, // &3F = 0x13 | 16 bytes / 4x4 block
+    FMT_DXT4_5       = 0x1A200154, // &3F = 0x14 | 16 bytes / 4x4 block
+    FMT_DXN          = 0x1A200171, // &3F = 0x31 | 16 bytes / 4x4 block
+    FMT_A8R8G8B8     = 0x1A200186  // &3F = 0x06
+} TEXTURE_FORMAT;
+
+// Xenon D3DDECLTYPE (The values the shipped declarations use plus their neighbors).
+typedef enum <uint> {
+    DECL_FLOAT1    = 0x2C23A4,
+    DECL_FLOAT2    = 0x2C23A5,
+    DECL_FLOAT3    = 0x2A23B9,
+    DECL_FLOAT4    = 0x1A23A6,
+    DECL_D3DCOLOR  = 0x182886,
+    DECL_UBYTE4    = 0x1A2286,
+    DECL_UBYTE4N   = 0x1A2086,
+    DECL_SHORT2    = 0x2C2359,
+    DECL_SHORT4    = 0x1A235A,
+    DECL_SHORT2N   = 0x2C2159,
+    DECL_SHORT4N   = 0x1A215A,
+    DECL_USHORT2N  = 0x2C2059,
+    DECL_USHORT4N  = 0x1A205A,
+    DECL_UDEC3     = 0x2A2287,
+    DECL_DEC3N     = 0x2A2187,
+    DECL_UDEC3N    = 0x2A2087,
+    DECL_FLOAT16_2 = 0x2C235F,
+    DECL_FLOAT16_4 = 0x1A2360
+} D3DDECLTYPE;
+
+typedef enum <ubyte> {
+    USAGE_POSITION     = 0,
+    USAGE_BLENDWEIGHT  = 1,
+    USAGE_BLENDINDICES = 2,
+    USAGE_NORMAL       = 3,
+    USAGE_PSIZE        = 4,
+    USAGE_TEXCOORD     = 5,
+    USAGE_TANGENT      = 6,
+    USAGE_BINORMAL     = 7,
+    USAGE_TESSFACTOR   = 8,
+    USAGE_POSITIONT    = 9,
+    USAGE_COLOR        = 10,
+    USAGE_FOG          = 11,
+    USAGE_DEPTH        = 12,
+    USAGE_SAMPLE       = 13
+} D3DDECLUSAGE;
+
+typedef enum <uint> {
+    PT_POINTLIST     = 1,
+    PT_LINELIST      = 2,
+    PT_LINESTRIP     = 3,
+    PT_TRIANGLELIST  = 4,
+    PT_TRIANGLEFAN   = 5,
+    PT_TRIANGLESTRIP = 6,
+    PT_RECTLIST      = 8,
+    PT_QUADLIST      = 13
+} D3DPRIMITIVETYPE;
+
+// .stream command opcodes (Size-prefixed records read from the data).
+typedef enum <ubyte> {
+    OP_SET_CONST   = 0x02,
+    OP_STATE       = 0x03,
+    OP_PARAM       = 0x14,
+    OP_SELECT      = 0x19,
+    OP_END         = 0x1D,
+    OP_SHADER_BIND = 0x20,
+    OP_DRAW        = 0x2E
+} STREAM_OPCODE;
+
+//--------------------------------------------------------------------
+// Container globals read before anything is declared
+//--------------------------------------------------------------------
+local uint  g_numAssets         <hidden=true> = ReadUInt(0x18);
+local uint  g_numSections       <hidden=true> = ReadUInt(0x1C);
+local uint  g_numBswGroups      <hidden=true> = ReadUInt(0x20);
+local uint  g_numBsw            <hidden=true> = ReadUInt(0x24);
+local uint  g_numGroups         <hidden=true> = ReadUInt(0x28);
+local uint  g_numRelocs         <hidden=true> = ReadUInt(0x2C);
+local uint  g_numPools          <hidden=true> = ReadUByte(0x3D);
+local uint  poolOffsets[8]      <hidden=true>;      // File offset of each pool
+local int64 g_tablesPos         <hidden=true> = ReadUInt(0x38) + ReadUInt(0x34);
+local int64 g_strBase           <hidden=true>;      // Asset name buffer
+local int64 g_sectionsPos       <hidden=true>;
+local int64 g_groupsPos         <hidden=true>;
+local int64 g_relocsPos         <hidden=true>;
+local uint  g_groupFirst[16384] <hidden=true>;      // First relocation of each group (6,961 groups at most)
+local int   g_assetData[8192]   <hidden=true>;      // .data section of each asset (2,267 assets at most)
+local int   g_assetGpu[8192]    <hidden=true>;
+local int   g_derefSec          <hidden=true> = -1; // Destination of the last Deref
+local uint  g_derefOff          <hidden=true>;
+
+//--------------------------------------------------------------------
+// Container helpers (raw reads, so they work before and during the parse)
+//--------------------------------------------------------------------
+int   SecAsset(int S) { return (int)ReadUInt(g_sectionsPos + 14 * S) - 1;       }
+uint  SecStart(int S) { return ReadUInt(g_sectionsPos + 14 * S + 4);            }
+uint  SecSize(int S)  { return ReadUInt(g_sectionsPos + 14 * S + 8);            }
+int   SecPool(int S)  { return (int)ReadUByte(g_sectionsPos + 14 * S + 12) - 1; }
+int64 SecPos(int S)   { return poolOffsets[SecPool(S)] + SecStart(S);           }
+
+// 0-based destination section of the pointer stored at section Sec + Off or -1 when that slot has no relocation (A null pointer).
+// Binary search: groups by source sectio, then the group's offsets.
+int RelocTarget(int Sec, uint Off) {
+    local uint want = Sec + 1;
+    local int  lo = 0, hi = (int)g_numGroups - 1, mid, g;
+    local uint a, b, m, cnt;
+    while (lo <= hi) {
+        mid = (lo + hi) / 2;
+        if (ReadUInt(g_groupsPos + 12 * mid) < want) lo = mid + 1; else hi = mid - 1;
+    }
+    for (g = lo; g < (int)g_numGroups; g++) {
+        if (ReadUInt(g_groupsPos + 12 * g) != want) break;
+        cnt = ReadUInt(g_groupsPos + 12 * g + 8);
+        a = g_groupFirst[g];
+        b = a + cnt;
+        while (a < b) {
+            m = (a + b) / 2;
+            if (ReadUInt(g_relocsPos + 4 * m) < Off) a = m + 1; else b = m;
+        }
+        if (a < g_groupFirst[g] + cnt && ReadUInt(g_relocsPos + 4 * a) == Off) return (int)ReadUInt(g_groupsPos + 12 * g + 4) - 1;
+    }
+    return -1;
+}
+
+// Follows the pointer at section Sec + Off: Returns the file position it points at (-1 for null) and leaves the destination in g_derefSec / g_derefOff for the next hop.
+int64 Deref(int Sec, uint Off) {
+    local int d = RelocTarget(Sec, Off);
+    if (d < 0) { g_derefSec = -1; g_derefOff = 0; return -1; }
+    g_derefSec = d;
+    g_derefOff = ReadUInt(SecPos(Sec) + Off);
+    return SecPos(d) + g_derefOff;
+}
+
+string DerefString(int Sec, uint Off) {
+    local int64 P = Deref(Sec, Off);
+    if (P < 0) return "";
+    return ReadString(P);
+}
+
+string AssetName(int A) {
+    if (A < 0 || A >= (int)g_numAssets) return "?";
+    return ReadString(g_strBase + ReadUInt(g_tablesPos + 4 + 4 * A));
+}
+
+string AssetLeaf(int A) {
+    local string full = AssetName(A);
+    local int p = 0, k;
+    for (k = 0; k < Strlen(full); k++)
+        if (full[k] == '\\' || full[k] == '/') p = k + 1;
+    return SubStr(full, p);
+}
+
+string AssetType(int A) {
+    if (A < 0 || A >= (int)g_numAssets || g_assetData[A] < 0) return "";
+    return ReadString(SecPos(g_assetData[A]), 32);
+}
+
+string AssetKindLabel(string Type) {
+    if (Type == "texture")                                             return "Texture";
+    if (Type == "rendergraph")                                         return "Model (Render Graph)";
+    if (Type == "hits"      || Type == "bboxhits" || Type == "hkhits") return "Collision";
+    if (Type == "animation" || Type == "darkanim")                     return "Animation";
+    if (Type == "darkpackage")                                         return "Package Directory";
+    if (Type == "darkcharacter")                                       return "Character Data";
+    if (Type == "darkbackground")                                      return "Level Data";
+    if (Type == "DarkXUI")                                             return "User Interface (XUI)";
+    if (Type == "aipads")                                              return "AI Pads";
+    if (Type == "glass")                                               return "Breakable Glass";
+    if (Strlen(Type) == 0)                                             return "Pool / Unknown Data";
+    return Type;
+}
+
+//--------------------------------------------------------------------
+// Container structures
+//--------------------------------------------------------------------
+typedef struct {
+    char Name[8]       <comment=".data | .gpu | .stream">;
+    uint Alignment     <comment="log2 bytes: 5 = 32 (.data) | 12 = 4 KB (.gpu) | 2 = 4 (.stream)">;
+    uint poolSection   <name="Pool Section", comment="1-based section of the shared pool asset; The loader keeps that section's asset">;
+    uint Size          <comment="The .data pool's size includes the tables">;
+    uint runtimeBase   <name="Runtime Base",   comment="Set at load; Section starts += base + offset", format=hex>;
+    uint runtimeOffset <name="Runtime Offset", comment="Set at load", format=hex>;
+    uint Unknown1C     <format=hex>;
+    uint Unknown20     <format=hex>;
+    uint loadSize      <name="Load Size">;
+} POOL_INFO <read=Str("%s | %u bytes | Alignment: 2^%u", this.Name, this.Size, this.Alignment)>;
+
+typedef struct {
+    char      Magic[4]            <comment="CAFF">;
+    char      Version[16]         <comment="28.01.05.0031">;
+    uint      headerHash          <name="Header Hash",          comment="ELF hash of the 0x180-byte header with this field zeroed (signed chars)", format=hex>;
+    uint      numAssets           <name="Asset Count">;
+    uint      numSections         <name="Section Count">;
+    uint      numByteswapGroups   <name="Byteswap Group Count", comment="0 in every shipped package">;
+    uint      numByteswaps        <name="Byteswap Count",       comment="0 in every shipped package">;
+    uint      numRelocationGroups <name="Relocation Group Count">;
+    uint      numRelocations      <name="Relocation Count">;
+    uint      numExtraEntries     <name="Extra Entry Count",    comment="16-byte records after the relocations; the loader doesn't read them">;
+    uint      dataSectionSize     <name="Data Size",            comment="The tables start at headerSize + this">;
+    uint      headerSize          <name="Header Size",          comment="0x180">;
+    ubyte     Flags               <format=hex>;
+    ubyte     numPools            <name="Pool Count",           comment="The loader's pool count">;
+    ubyte     Unknown3E           <format=hex>;
+    ubyte     Unknown3F           <format=hex>;
+    POOL_INFO Pools[8]            <comment="Only the first numPools are used">;
+} CAFF_HEADER <read=Str("%s v%s | %u Assets", this.Magic, this.Version, this.numAssets)>;
+
+typedef struct (uint Count) {
+    uint stringBufferLength <name="String Buffer Size">;
+    if (Count > 0)              uint stringOffsets[Count] <name="String Offsets">;
+    if (stringBufferLength > 0) char stringBuffer[stringBufferLength] <name="String Buffer">;
+} ASSET_NAMES <name="Asset Names">;
+
+typedef struct {
+    uint         Asset          <comment="1-based">;
+    uint         Start          <comment="Offset in its pool">;
+    uint         Size;
+    SECTION_TYPE sectionType    <name="Section Type", comment="1-based pool">;
+    ubyte        startAlignment <name="Start Alignment">;
+} SECTION_ENTRY <read=ReadSectionEntry>;
+
+string ReadSectionEntry(SECTION_ENTRY &S) {
+    local string T = "?";
+    if      (S.sectionType == 1) T = ".data";
+    else if (S.sectionType == 2) T = ".gpu";
+    else if (S.sectionType == 3) T = ".stream";
+    return Str("Asset %u | %s | +0x%08X | %u bytes", S.Asset - 1, T, S.Start, S.Size);
+}
+
+typedef struct {
+    uint Section     <comment="1-based">;
+    uint elementSize <name="Element Size">;
+    uint Count;
+} BYTESWAP_GROUP;
+
+typedef struct {
+    uint sourceSection      <name="Source Section",      comment="1-based section index">;
+    uint destinationSection <name="Destination Section", comment="1-based; *(source + offset) += its address">;
+    uint pointerCount       <name="Pointer Count">;
+} RELOCATION_GROUP <read=Str("Section %u -> Section %u | %u Pointers", this.sourceSection - 1, this.destinationSection - 1, this.pointerCount)>;
+
+typedef struct { uint Unknown[4] <format=hex>; } EXTRA_DATA <name="Extra Data", comment="Not read by the loader">;
+
+typedef struct (uint Size) { ubyte Data[Size] <format=hex>; } DATA_BLOCK <name="Data Block">;
+
+//--------------------------------------------------------------------
+// .data asset headers
+//--------------------------------------------------------------------
+typedef struct {
+    char           Name[8]               <comment="texture">;
+    char           Version[16];
+    TEXTURE_FORMAT imageFormat           <name="Image Format", comment="Packed Xenon D3DFORMAT">;
+    TEXTURE_TYPE   imageType             <name="Image Type">;
+    uint           Unknown20             <format=hex>;
+    ushort         imageWidth            <name="Image Width">;
+    ushort         imageHeight           <name="Image Height">;
+    uint           imageBaseAddress      <name="Image Base Address", comment="Set at load">;
+    ubyte          imageMipCount         <name="Mip Count">;
+    ubyte          Padding[3];
+    uint           headerTail            <name="Header Tail", comment="0x38: 2D | 0x40: Array">;
+    uint           imageDepthOrArraySize <name="Depth or Array Size">;
+} TEXTURE_HEADER <read=Str("%s | %s | %s | %ux%u | %u Mips", this.Name, EnumToString(this.imageFormat),
+                           EnumToString(this.imageType), this.imageWidth, this.imageHeight, this.imageMipCount)>;
+
+// Bytes per 4x4 block (compressed) or per texel.
+uint TexelPitch(uint Format) {
+    switch (Format & 0x3F) {
+        case 0x12: return 8;
+        case 0x13: return 16;
+        case 0x14: return 16;
+        case 0x31: return 16;
+        case 0x06: return 4;
+        case 0x0A: return 4;
+        case 0x02: return 1;
+        default:   return 0;
+    }
+}
+
+int IsBlockCompressed(uint Format) {
+    local uint F = Format & 0x3F;
+    return (F == 0x12 || F == 0x13 || F == 0x14 || F == 0x31);
+}
+
+// Bytes the GPU reserves for one tiled mip level (tiles of 32x32 blocks).
+uint TiledLevelSize(uint Width, uint Height, uint Format) {
+    local uint TP = TexelPitch(Format), bWidth, bHeight;
+    if (TP == 0) return 0;
+    if (IsBlockCompressed(Format)) {
+        bWidth  = Width  / 4; if (bWidth  < 1) bWidth  = 1;
+        bHeight = Height / 4; if (bHeight < 1) bHeight = 1;
+    }
+    else { bWidth = Width; bHeight = Height; }
+    return AlignUp(bWidth, 32) * AlignUp(bHeight, 32) * TP;
+}
+
+typedef struct {
+    char  Name[16]            <comment="bboxhits">;
+    uint  Hash                <format=hex>;
+    uint  Unknown[3]          <format=hex>;
+    VEC3F boundingBoxMinimum  <name="Bounding Box Minimum">;
+    VEC3F boundingBoxMaximum  <name="Bounding Box Maximum">;
+    uint  Unknown2[2]         <format=hex>;
+    ubyte Reserved[20];
+    uint  Unknown3            <format=hex>;
+    VEC3F boundingBox2Minimum <name="Bounding Box 2 Minimum">;
+    VEC3F boundingBox2Maximum <name="Bounding Box 2 Maximum">;
+    uint  Unknown4            <format=hex>;
+} BBOXHITS_HEADER;
+
+typedef struct {
+    char  Name[7]            <comment="hkhits (baked Havok collision, not a Havok packfile)">;
+    ubyte Reserved[41];
+    uint  nodeOffset         <name="Node Offset", comment="+0x30: offset to the 8-byte node array (observed 0x60)">;
+    VEC3F boundingBoxMinimum <name="Bounding Box Minimum">;
+    VEC3F boundingBoxMaximum <name="Bounding Box Maximum">;
+    uint  Count;
+    uint  Unknown[4] <format=hex>;
+} HAVOKHITS_HEADER;
+
+typedef struct {
+    char Name[10]    <comment="animation">;
+    char Version[14];
+} ANIMATION_HEADER <read=Str("%s v%s", this.Name, this.Version)>;
+
+typedef struct {
+    uint nameOffset <name="Name Offset", comment="Relocated -> asset name string">;
+    uint typeOffset <name="Type Offset", comment="Relocated -> short tag (e.g. xml) or 0">;
+    ubyte Reserved[24];
+} DARKPACKAGE_OFFSETS <read=Str("Name: +%u | Type: +%u", this.nameOffset, this.typeOffset)>;
+
+typedef struct {
+    char packageName[16] <name="Package Name">;
+    ubyte Reserved[16];
+    uint numEntries      <name="Package Entry Count">;
+    if (numEntries > 0) DARKPACKAGE_OFFSETS Entries[numEntries] <optimize=false>;
+} DARKPACKAGE_ENTRY <read=Str("%s | %u Entries", this.packageName, this.numEntries)>;
+
+// darkcharacter (.dbm): Its init finds the ndSkeleton of the character's rendergraph and keeps the node and its joint count.
+// The body also carries baked Havok shapes (hkListShape, hkMoppCode, etc.).
+typedef struct {
+    char Name[16]   <comment="darkcharacter">;
+    uint Hash       <format=hex>;
+    uint dataSize   <name="Data Size">;
+    uint Unknown18  <format=hex>;
+    uint Unknown1C  <format=hex>;
+    uint bodyOffset <name="Body Offset">;
+} DARKCHARACTER_HEADER <read=Str("darkcharacter | %u bytes", this.dataSize)>;
+
+// darkanim (.rba): Its init treats the blob at +0x2C as self-relocating: blob[2] -> list of offsets ending in -1, and each listed dword gets blob + 12 added.
+// The clip layout after that is unknown.
+typedef struct {
+    local int64 RBAStringOffsetBase <hidden=true> = FTell();
+    char  Name[16]   <comment="darkanim">;
+    float Version;
+    uint  dataSize   <name="Data Size">;
+    uint  Unknown18  <format=hex>;
+    uint  Unknown1C  <format=hex>;
+    uint  nameOffset <name="Name Offset", comment="Relative offset to the animation ID string">;
+    local int64 RBAStringOffsetReturn <hidden=true> = FTell();
+    FSeek(RBAStringOffsetBase + nameOffset);
+    string animationName <name="Animation Name">;
+    FSeek(RBAStringOffsetReturn);
+} DARKANIM_HEADER <read=Str("darkanim v%.3f | %u bytes", this.Version, this.dataSize)>;
+
+typedef struct {
+    char Name[16]   <comment="aipads">;
+    uint Count;
+    uint Unknown14  <format=hex>;
+    uint Unknown18  <format=hex>;
+    uint Unknown1C  <format=hex>;
+    uint Hash       <format=hex>;
+    uint Unknown24  <format=hex>;
+    uint Unknown28  <format=hex>;
+    uint dataSize   <name="Data Size">;
+    uint Sentinel   <format=hex, comment="0xFEEDBEEF">;
+} AIPADS_HEADER <read=Str("aipads | %u bytes", this.dataSize)>;
+
+typedef struct {
+    char Name[16]   <comment="darkbackground">;
+    uint Hash       <format=hex>;
+    uint Unknown14  <format=hex>;
+    uint Unknown[3] <format=hex>;
+    uint FieldA     <comment="observed 0x20">;
+    uint FieldB     <comment="observed 0x20">;
+    uint Unknown30  <format=hex>;
+    uint Unknown34  <format=hex>;
+} DARKBACKGROUND_HEADER <read=Str("darkbackground | %u, %u", this.FieldA, this.FieldB)>;
+
+typedef struct {
+    char Name[16]   <comment="glass">;
+    uint Value      <format=hex>;
+    uint Unknown[5] <format=hex>;
+} GLASS_HEADER <read=Str("glass | 0x%08X", this.Value)>;
+
+// DarkXUI (.dx): A wrapper around a Microsoft XUI binary scene ("XUIB" version 5: STRN / VECT / CUST / DATA chunks) plus the asset IDs it references (aid_texture_...). Read from the data; The XUIB body isn't parsed.
+typedef struct (int Sec) {
+    char Name[16]       <comment="DarkXUI">;
+    uint Unknown10      <format=hex>;
+    uint Unknown14[3]   <format=hex>;
+    uint xuibSize       <name="XUIB Size">;
+    uint xuibPointer    <name="XUIB Pointer", comment="Relocated", format=hex>;
+    uint stringsSize    <name="Referenced IDs Size">;
+    uint stringsPointer <name="Referenced IDs Pointer", comment="Relocated", format=hex>;
+    local int64 back <hidden=true> = FTell();
+    local int64 P <hidden=true> = Deref(Sec, 0x24);
+    if (P >= 0) {
+        FSeek(P);
+        DATA_BLOCK XUIB(xuibSize) <comment="XUIB scene">;
+    }
+    P = Deref(Sec, 0x2C);
+    if (P >= 0 && stringsSize > 0) {
+        FSeek(P);
+        char referencedIDs[stringsSize] <name="Referenced IDs">;
+    }
+    FSeek(back);
+} DARKXUI_HEADER <read=Str("DarkXUI | XUIB %u bytes", this.xuibSize)>;
+
+//--------------------------------------------------------------------
+// Render Graph
+//--------------------------------------------------------------------
+typedef struct {
+    char  Name[12]       <comment="rendergraph">;
+    char  Version[16];
+    uint  Unknown1C      <format=hex>;
+    uint  numTextures    <name="Texture Count", comment="Entries of the texture table at +0x54">;
+    uint  rootsPointer   <name="Roots Pointer", comment="Relocated -> node pointer array", format=hex>;
+    uint  numRoots       <name="Root Count">;
+    uint  namesPointer   <name="Name Table Pointer", comment="Relocated -> RG_NAME_TABLE (joint names)", format=hex>;
+    uint  Pointer30      <comment="Relocated or 0 -> table of named Maya nodes (|Frame|_PART_...); untraced", format=hex>;
+    uint  Unknown34;
+    float Unknown38[4]   <comment="untraced">;
+    uint  Unknown48      <format=hex>;
+    uint  visibilityPointer <name="Visibility Pointer", comment="Relocated or 0 -> embedded 'visibility' object", format=hex>;
+    uint  Unknown50      <format=hex>;
+    uint  texturesPointer <name="Texture Table Pointer", comment="Relocated -> numTextures pointers into texture assets (filled at load)", format=hex>;
+    uint  Unknown58[2]   <format=hex>;
+    uint  Unknown60      <format=hex>;
+    uint  Unknown64[4]   <format=hex>;
+    uint  Pointer74      <comment="Relocated or 0; untraced", format=hex>;
+    uint  Unknown78;
+    uint  lightingPointer <name="Lighting Pointer", comment="Relocated or 0 -> 'lighting' object", format=hex>;
+} RENDERGRAPH_HEADER <read=Str("%s v%s | %u Roots | %u Textures", this.Name, this.Version, this.numRoots, this.numTextures)>;
+
+// Header +0x2C. Three tables of count 12-byte records: By name then two identical copies sorted by a 32-bit hash {hash, 0, -> by-name record} (The hash function is untraced).
+// The index of a joint's name is its index in the ndSkeleton (every joint of all 1,172 skeletons has one); Other entries name other scene objects.
+typedef struct {
+    uint namePointer  <name="Name", format=hex>;
+    uint name2Pointer <name="Name (copy)", format=hex>;
+    uint Index;
+} RG_NAME <read=Str("%u", this.Index)>;
+
+typedef struct {
+    uint hash <format=hex>;
+    uint Zero;
+    uint recordPointer <name="Record Pointer", format=hex>;
+} RG_NAME_HASH;
+
+typedef struct (int Sec) {
+    local int64 back <hidden=true>;
+    local int64 P <hidden=true>;
+    uint Count;
+    uint byNamePointer   <name="By Name Pointer",   format=hex>;
+    uint byHashPointer   <name="By Hash Pointer",   format=hex>;
+    uint byHash2Pointer  <name="By Hash Pointer 2", format=hex>;
+    uint stringsPointer  <name="Strings Pointer",   format=hex>;
+    uint strings2Pointer <name="Strings Pointer 2", format=hex>;
+    back = FTell();
+    P = Deref(Sec, startof(byNamePointer) - SecPos(Sec));
+    if (P >= 0 && Count > 0) {
+        FSeek(P);
+        RG_NAME byName[Count] <name="By Name">;
+    }
+    P = Deref(Sec, startof(byHashPointer) - SecPos(Sec));
+    if (P >= 0 && Count > 0) {
+        FSeek(P);
+        RG_NAME_HASH byHash[Count] <name="By Hash">;
+    }
+    FSeek(back);
+} RG_NAME_TABLE <read=Str("%u Names", this.Count)>;
+
+// Name of joint Index: Scans the rendergraph's name table (header section Sec).
+string JointName(int Sec, uint Index) {
+    local int64 T = Deref(Sec, 0x2C), A;
+    local int   tSec;
+    local uint  n, i, aOff;
+    if (T < 0) return "";
+    tSec = g_derefSec;
+    n = ReadUInt(T);
+    A = Deref(tSec, g_derefOff + 4);
+    if (A < 0) return "";
+    aOff = g_derefOff;
+    for (i = 0; i < n; i++)
+        if (ReadUInt(A + 12 * i + 8) == Index) return DerefString(g_derefSec, aOff + 12 * i);
+    return "";
+}
+
+// Node header
+typedef struct {
+    uint   typeNamePointer <name="Type Name",  comment="Relocated -> pool asset", format=hex>;
+    ushort typeIndex       <name="Type Index", comment="Runtime (node registry)">;
+    ushort Unknown06       <format=hex>;
+    uint   Flags           <comment="Runtime", format=hex>;
+    uint   stateOffset     <name="State Offset",   comment="Runtime: per-instance state">;
+    uint   registryEntry   <name="Registry Entry", comment="Runtime: name[80] + vtable", format=hex>;
+    uint   childPointer    <name="First Child",  format=hex>;
+    uint   siblingPointer  <name="Next Sibling", format=hex>;
+    uint   parentPointer   <name="Parent", format=hex>;
+    uint   Unknown20       <format=hex>;
+    uint   Unknown24       <format=hex>;
+    uint   streamPointerA  <name="Stream Pointer A", comment="Relocated -> .stream", format=hex>;
+    uint   streamPointerB  <name="Stream Pointer B", comment="Relocated -> .stream", format=hex>;
+} NODE_HEADER;
+
+// ---- ndSkeleton ----
+typedef struct (int RGSec, uint Index) {
+    local uint   jIndex <hidden=true> = Index;
+    local string jName  <hidden=true> = JointName(RGSec, Index);
+    VEC3F  Local   <comment="Translation from the parent">;
+    VEC3F  World   <comment="Bind position, authoritative: 13 props with a scaled root break world == parent + local">;
+    short  Parent;
+    short  Child;
+    short  Sibling;
+    short  Index2  <name="Index">;
+    short  Mirror  <comment="Mirrored joint (set on one side)">;
+    ushort Flags   <format=hex, comment="0x0100">;
+} JOINT <read=Str("%u %s | parent %d", this.jIndex, this.jName, this.Parent)>;
+
+// ---- ndMtxArray ----
+typedef struct {
+    ushort Joint     <comment="Joint of the ancestor ndSkeleton">;
+    ushort Unknown02 <format=hex, comment="0xFFFF in every entry">;
+    uint   Unknown04 <format=hex, comment="0x7F000000 in every entry">;
+} MTX_ENTRY <read=Str("joint %u", this.Joint)>;
+
+// ---- ndVertexBuffer2 ----
+typedef struct {
+    uint stride;
+    uint namePointer <name="Stream Name", comment="Relocated -> v:position / v:tex0 / etc. (just a label)", format=hex>;
+    uint d3dBuffer   <name="D3D Vertex Buffer", comment="Runtime header", format=hex>;
+    uint dataPointer <name="Data Pointer", comment="Relocated -> .gpu", format=hex>;
+    uint Size;
+} STREAM_RECORD <read=Str("stride %u | %u bytes", this.stride, this.Size)>;
+
+typedef struct {
+    ushort       Stream;
+    ushort       Offset;
+    D3DDECLTYPE  Type;
+    ubyte        Method;
+    D3DDECLUSAGE Usage;
+    ubyte        usageIndex <name="Usage Index">;
+    ubyte        Padding;
+} VERTEX_ELEMENT <read=Str("stream %u +%u %s %s%u", this.Stream, this.Offset, EnumToString(this.Type), EnumToString(this.Usage), this.usageIndex)>;
+
+// One per shader pass, in the pool asset (88 bytes). The vertex buffer's init function creates the D3D declaration from +0x1C and the vertex shader from +0x20
+// VertexDecl_SetConstants uploads posScale / uvScale to the registers at +0x12 / +0x14 (0xFFFF = the shader takes no such constant).
+typedef struct (int Sec, uint Off) {
+    local int64 back <hidden=true>;
+    local int64 P <hidden=true>;
+    local int   n <hidden=true>;
+    uint   streamRecordsPointer <name="Stream Records Pointer", comment="Relocated -> ubyte per stream: ndVertexBuffer2 record that feeds it", format=hex>;
+    uint   Unknown04      <format=hex>;
+    ubyte  numStreams     <name="Stream Count">;
+    ubyte  Unknown09[7]   <format=hex>;
+    ushort skinRegister   <name="Skin Register", comment="Bone matrices, 3 registers per shader bone slot">;
+    ushort posScaleRegister <name="c:posscale Register">;
+    ushort uvScaleRegister  <name="c:uvscale Register">;
+    ushort skinIdxScaleRegister <name="c:skinIdxScale Register">;
+    uint   Unknown18      <format=hex>;
+    uint   elementsPointer <name="Elements Pointer", comment="Relocated -> D3DVERTEXELEMENT9 list, ends with stream 0xFF", format=hex>;
+    uint   shaderPointer  <name="Vertex Shader Pointer", comment="Relocated -> microcode", format=hex>;
+    uint   Unknown24[4]   <format=hex>;
+    float  posScale       <name="c:posscale", comment="Multiplies SHORT4 positions">;
+    float  uvScale        <name="c:uvscale", comment="Multiplies SHORT2 texture coordinates">;
+    uint   d3dDeclaration <name="D3D Declaration", comment="Runtime", format=hex>;
+    uint   d3dShader      <name="D3D Vertex Shader", comment="Runtime", format=hex>;
+    uint   samplersPointer <name="Samplers Pointer", comment="36-byte entries: texture index into the rendergraph texture table + sampler states", format=hex>;
+    uint   numSamplers    <name="Sampler Count">;
+    uint   Unknown4C[3]   <format=hex>;
+    back = FTell();
+    P = Deref(Sec, Off + 0x1C);
+    if (P >= 0) {
+        FSeek(P);
+        for (n = 0; ReadUShort(FTell()) != 0xFF && n < 64; n++) VERTEX_ELEMENT Element;
+        ubyte EndMarker[12] <comment="D3DDECL_END">;
+    }
+    P = Deref(Sec, Off);
+    if (P >= 0 && numStreams > 0) { FSeek(P); ubyte streamRecord[numStreams] <name="Record per Stream">; }
+    FSeek(back);
+} VERTEX_DECL <read=Str("%u streams | posscale %g | uvscale %g", this.numStreams, this.posScale, this.uvScale)>;
+
+// ---- Vertex Element Types ----
+typedef struct (float Scale) {
+    short X, Y, Z, W;
+    local float S <hidden=true> = Scale;
+} POSITION_SHORT4 <read=Str("(X: %f | Y: %f | Z: %f) = raw x c:posscale %g", this.X * this.S, this.Y * this.S, this.Z * this.S, this.S)>;
+
+typedef struct (float Scale) {
+    short U, V;
+    local float S <hidden=true> = Scale;
+} TEXCOORD_SHORT2 <read=Str("(U: %f | V: %f) = raw x c:uvscale %g", this.U * this.S, this.V * this.S, this.S)>;
+
+// SHORT4 bone indices, stored x 3 (three constant registers per bone matrix).
+// Index / 3 is the shader bone slot which the parent ndRigidSkinIdx turns into an ndMtxArray entry and that into a joint.
+typedef struct { short X, Y, Z, W; } BLEND_INDICES <read=Str("Slots %d, %d, %d, %d (raw / 3)", this.X / 3, this.Y / 3, this.Z / 3, this.W / 3)>;
+
+// UBYTE4N weights: x is the low byte of the big-endian dword so the bytes are stored W, Z, Y, X.
+// Lane X pairs with BLEND_INDICES.X; The four sum to 255.
+typedef struct { ubyte W, Z, Y, X; } BLEND_WEIGHTS <read=Str("(X: %u | Y: %u | Z: %u | W: %u) / 255", this.X, this.Y, this.Z, this.W)>;
+
+// One vertex of one stream: every element of the declaration that reads this stream, at its offset.
+typedef struct (int64 ElementsPos, uint Stream, uint Stride, float PosScale, float UVScale) {
+    local int64 vBase <hidden=true> = FTell();
+    local int64 e     <hidden=true> = ElementsPos;
+    while (ReadUShort(e) != 0xFF) {
+        if (ReadUShort(e) == Stream) {
+            FSeek(vBase + ReadUShort(e + 2));
+            if (ReadUByte(e + 9) == USAGE_POSITION) {
+                if      (ReadUInt(e + 4) == DECL_SHORT4) POSITION_SHORT4 Position(PosScale);
+                else if (ReadUInt(e + 4) == DECL_FLOAT3) VEC3F Position <comment="Model units, no scale">;
+                else uint Position <format=hex>;
+            }
+            else if (ReadUByte(e + 9) == USAGE_BLENDINDICES) { if (ReadUInt(e + 4) == DECL_SHORT4) BLEND_INDICES BlendIndices; else uint BlendIndices <format=hex>;  }
+            else if (ReadUByte(e + 9) == USAGE_BLENDWEIGHT)  { if (ReadUInt(e + 4) == DECL_UBYTE4N) BLEND_WEIGHTS BlendWeights; else uint BlendWeights <format=hex>; }
+            else if (ReadUByte(e + 9) == USAGE_NORMAL)       { if (ReadUInt(e + 4) == DECL_DEC3N) DEC3N Normal;   else uint Normal <format=hex>;                     }
+            else if (ReadUByte(e + 9) == USAGE_TANGENT)      { if (ReadUInt(e + 4) == DECL_DEC3N) DEC3N Tangent;  else uint Tangent <format=hex>;                    }
+            else if (ReadUByte(e + 9) == USAGE_BINORMAL)     { if (ReadUInt(e + 4) == DECL_DEC3N) DEC3N Binormal; else uint Binormal <format=hex>;                   }
+            else if (ReadUByte(e + 9) == USAGE_COLOR) {
+                // UBYTE4N in every shipped declaration: the shader sees x = byte 3 ... w = byte 0. Shown with x as
+                // red (storage order A, B, G, R); the shader's swizzle is untraced. D3DCOLOR would be ARGB.
+                if      (ReadUInt(e + 4) == DECL_UBYTE4N)  COLOR_ABGR Color;
+                else if (ReadUInt(e + 4) == DECL_D3DCOLOR) COLOR_ARGB Color;
+                else                           uint Color <format=hex>;
+            }
+            else if (ReadUByte(e + 9) == USAGE_TEXCOORD) {
+                // 3,348 declarations have SHORT2 coordinates with the c:uvscale register 0xFFFF (scale 0); their scale isn't a shader constant and is untraced so the raw values show as 0.
+                if (ReadUInt(e + 4) == DECL_SHORT2) {
+                    switch (ReadUByte(e + 10)) {
+                        case 0:  TEXCOORD_SHORT2 TexCoord0(UVScale); break;
+                        case 1:  TEXCOORD_SHORT2 TexCoord1(UVScale); break;
+                        case 2:  TEXCOORD_SHORT2 TexCoord2(UVScale); break;
+                        case 3:  TEXCOORD_SHORT2 TexCoord3(UVScale); break;
+                        default: TEXCOORD_SHORT2 TexCoordN(UVScale); break;
+                    }
+                }
+                else if (ReadUInt(e + 4) == DECL_FLOAT2) {
+                    switch (ReadUByte(e + 10)) {
+                        case 0:  VEC2F TexCoord0; break;
+                        case 1:  VEC2F TexCoord1; break;
+                        default: VEC2F TexCoordN; break;
+                    }
+                }
+                else if (ReadUInt(e + 4) == DECL_DEC3N) DEC3N TexCoordPacked <comment="DEC3N texture coordinate (TEXCOORD2/3: extra frame vectors)">;
+                else uint texCoordRaw <format=hex>;
+            }
+            else uint Other <format=hex>;
+        }
+        e += 12;
+    }
+    FSeek(vBase + Stride);
+} VERTEX;
+
+typedef struct (int64 ElementsPos, uint Stream, uint Stride, uint Count, float PosScale, float UVScale) {
+    local uint vCount  <hidden=true> = Count;
+    local uint vStride <hidden=true> = Stride;
+    local uint q       <hidden=true>;
+    for (q = 0; q < Count; q++) VERTEX Vertex(ElementsPos, Stream, Stride, PosScale, UVScale);
+} VERTEX_STREAM <read=Str("%u Vertices | stride %u", this.vCount, this.vStride)>;
+
+// ---- ndPushBuffer ----
+string PrimName(uint PrimType) {
+    switch (PrimType) {
+        case PT_TRIANGLELIST:  return "triangle list";
+        case PT_TRIANGLEFAN:   return "triangle fan";
+        case PT_TRIANGLESTRIP: return "triangle strip";
+        case PT_QUADLIST:      return "quad list";
+        default:               return Str("type %u", PrimType);
+    }
+}
+
+uint IndexCount(uint PrimType, uint PrimCount) {
+    switch (PrimType) {
+        case PT_TRIANGLELIST:  return 3 * PrimCount;
+        case PT_TRIANGLEFAN:   return PrimCount + 2;
+        case PT_TRIANGLESTRIP: return PrimCount + 2;
+        case PT_QUADLIST:      return 4 * PrimCount;
+        default:               return 0;
+    }
+}
+
+typedef struct (uint PrimType, uint PrimCount, uint VertexCount, uint Wide) {
+    local uint dType  <hidden=true> = PrimType;
+    local uint dPrims <hidden=true> = PrimCount;
+    local uint dVerts <hidden=true> = VertexCount;
+    local uint dWide  <hidden=true> = Wide;
+    local uint n      <hidden=true> = IndexCount(PrimType, PrimCount);
+    if (n > 0) {
+        if (Wide) uint   Index[n];
+        else      ushort Index[n];
+    }
+} DRAW_INDICES <read=Str("%s | %u primitives | %u vertices | %u-bit", PrimName(this.dType), this.dPrims, this.dVerts, this.dWide ? 32 : 16)>;
+
+// Scratch for RG_NODE, shared by every node (declared once instead of once per node).
+local int64 t_P <hidden=true>, t_Q <hidden=true>, t_E <hidden=true>;
+local int   t_s <hidden=true>, t_ps <hidden=true>, t_best <hidden=true>, t_bestN <hidden=true>, t_k <hidden=true>;
+local uint  t_i <hidden=true>, t_n <hidden=true>, t_cnt <hidden=true>, t_po <hidden=true>, t_rec <hidden=true>;
+local uint  t_recOff <hidden=true>, t_stride <hidden=true>, t_size <hidden=true>, t_wide <hidden=true>;
+local uint  t_vcOff <hidden=true>, t_ptOff <hidden=true>, t_pcOff <hidden=true>, t_ixOff <hidden=true>;
+local int   t_vcSec <hidden=true>, t_ptSec <hidden=true>, t_pcSec <hidden=true>, t_ixSec <hidden=true>;
+local int   t_dSec <hidden=true>, t_declSec <hidden=true>;
+local uint  t_dOff <hidden=true>, t_declOff <hidden=true>;
+local float t_pScale <hidden=true>, t_uScale <hidden=true>;
+
+// ---- one node with its typed fields ----
+typedef struct (int Sec, uint Off, uint Depth, int RGSec) {
+    local int    nSec   <hidden=true> = Sec;
+    local uint   nOff   <hidden=true> = Off;
+    local uint   nDepth <hidden=true> = Depth;
+    local string nType  <hidden=true> = DerefString(Sec, Off);
+    local int64  nPos   <hidden=true> = SecPos(Sec) + Off;
+    local int64  nEnd   <hidden=true>;
+    FSeek(nPos);
+    NODE_HEADER Header;
+    nEnd = nPos + 0x30;
+
+    if (nType == "ndSkeleton") {
+        uint numJoints     <name="Joint Count", comment="Low 16 bits are the count">;
+        uint jointsPointer <name="Joints Pointer", format=hex>;
+        nEnd = FTell();
+        t_P = Deref(Sec, Off + 0x34);
+        if (t_P >= 0) {
+            FSeek(t_P);
+            for (t_i = 0; t_i < (numJoints & 0xFFFF); t_i++) JOINT Joint(RGSec, t_i);
+        }
+    }
+    else if (nType == "ndMtxArray") {
+        uint entriesPointer <name="Entries Pointer", format=hex>;
+        uint numEntries     <name="Entry Count">;
+        nEnd = FTell();
+        t_P = Deref(Sec, Off + 0x30);
+        if (t_P >= 0 && numEntries > 0) { FSeek(t_P); MTX_ENTRY Entry[numEntries] <comment="matrix i = state x skeleton matrix of Joint">; }
+    }
+    else if (nType == "ndRigidSkinIdx") {
+        uint palettePointer <name="Palette Pointer", format=hex>;
+        uint numSlots       <name="Slot Count">;
+        nEnd = FTell();
+        t_P = Deref(Sec, Off + 0x30);
+        if (t_P >= 0 && numSlots > 0) { FSeek(t_P); ubyte Palette[numSlots] <comment="Shader bone slot i (BLENDINDICES / 3) -> ndMtxArray entry">; }
+    }
+    else if (nType == "ndVertexBuffer2") {
+        uint streamsPointer <name="Stream Records Pointer", format=hex>;
+        uint declSetPointer <name="Declaration Set Pointer", format=hex>;
+        uint numStreams     <name="Stream Record Count">;
+        nEnd = FTell();
+        t_P = Deref(Sec, Off + 0x30);
+        if (t_P >= 0 && numStreams > 0) { FSeek(t_P); STREAM_RECORD Record[numStreams]; }
+        t_recOff = g_derefOff; t_dSec = g_derefSec;
+        // Declaration Set: {uint passes, decl*[passes], alternate decl*[passes]}
+        t_Q = Deref(Sec, Off + 0x34);
+        if (t_Q >= 0) {
+            t_s = g_derefSec; t_po = g_derefOff;
+            FSeek(t_Q);
+            struct {
+                uint numPasses       <name="Pass Count">;
+                uint declsPointer    <name="Declarations Pointer",           format=hex>;
+                uint altDeclsPointer <name="Alternate Declarations Pointer", format=hex>;
+            } DeclarationSet;
+            t_best = -1; t_bestN = -1;
+            for (t_k = 0; t_k < 2; t_k++) {
+                t_E = Deref(t_s, t_po + 4 + 4 * t_k);
+                if (t_E < 0) continue;
+                t_ps = g_derefSec;
+                for (t_i = 0; t_i < DeclarationSet.numPasses; t_i++) {
+                    t_P = Deref(t_ps, ReadUInt(SecPos(t_s) + t_po + 4 + 4 * t_k) + 4 * t_i);
+                    if (t_P < 0) continue;
+                    t_declSec = g_derefSec; t_declOff = g_derefOff;
+                    FSeek(t_P);
+                    if (t_k == 0) VERTEX_DECL Declaration(t_declSec, t_declOff);
+                    else        VERTEX_DECL AlternateDeclaration(t_declSec, t_declOff);
+                    // The main lit pass carries every attribute: decode with the plain declaration that has the most.
+                    if (t_k == 0) {
+                        t_n = 0;
+                        t_Q = Deref(t_declSec, t_declOff + 0x1C);
+                        if (t_Q >= 0) while (ReadUShort(t_Q + 12 * t_n) != 0xFF && t_n < 64) t_n++;
+                        if ((int)t_n > t_bestN) { t_bestN = t_n; t_best = t_i; }
+                    }
+                }
+            }
+            if (g_decodeGeometry && DECODE_VERTICES && t_best >= 0 && t_dSec >= 0) {
+                // Re-resolve the chosen declaration and decode each of its streams.
+                t_E = Deref(t_s, t_po + 4);
+                t_P = Deref(g_derefSec, ReadUInt(SecPos(t_s) + t_po + 4) + 4 * t_best);
+                t_ps = g_derefSec; t_i = g_derefOff;
+                t_pScale = ReadFloat(t_P + 0x34);
+                t_uScale = ReadFloat(t_P + 0x38);
+                t_E = Deref(t_ps, t_i + 0x1C); // Elements
+                t_Q = Deref(t_ps, t_i);        // Stream -> Record Bytes
+                if (t_E >= 0 && t_Q >= 0) {
+                    for (t_k = 0; t_k < ReadUByte(t_P + 8); t_k++) {
+                        t_rec = ReadUByte(t_Q + t_k);
+                        if (t_rec >= numStreams) continue;
+                        t_stride = ReadUInt(SecPos(t_dSec) + t_recOff + 20 * t_rec);
+                        t_size   = ReadUInt(SecPos(t_dSec) + t_recOff + 20 * t_rec + 16);
+                        if (t_stride == 0) continue;
+                        t_cnt = t_size / t_stride;
+                        if (t_cnt > MAX_VERTICES) continue;
+                        t_P = Deref(t_dSec, t_recOff + 20 * t_rec + 12);
+                        if (t_P < 0) continue;
+                        FSeek(t_P);
+                        VERTEX_STREAM Vertices(t_E, t_k, t_stride, t_cnt, t_pScale, t_uScale);
+                    }
+                }
+            }
+        }
+    }
+    else if (nType == "ndPushBuffer") {
+        uint numDraws            <name="Draw Count">;
+        uint indexBuffersPointer <name="D3D Index Buffers Pointer", comment="Runtime headers", format=hex>;
+        uint vertexCountsPointer <name="Vertex Counts Pointer", format=hex>;
+        uint indexDataPointer    <name="Index Data Pointers Pointer", comment="-> pointers into .gpu (or the asset's .stream)", format=hex>;
+        uint primTypesPointer    <name="Primitive Types Pointer", format=hex>;
+        uint primCountsPointer   <name="Primitive Counts Pointer", format=hex>;
+        ubyte Unknown48          <format=hex>;
+        ubyte wideIndices        <name="32-bit Indices", comment="Push buffer init function doubles the index buffer size when set">;
+        nEnd = FTell();
+        t_P = Deref(Sec, Off + 0x38); t_vcSec = g_derefSec; t_vcOff = g_derefOff;
+        if (t_P >= 0 && numDraws > 0) { FSeek(t_P); uint vertexCounts[numDraws] <name="Vertex Counts", comment="Vertices each draw uses (every index is below this)">; }
+        t_P = Deref(Sec, Off + 0x40); t_ptSec = g_derefSec; t_ptOff = g_derefOff;
+        if (t_P >= 0 && numDraws > 0) { FSeek(t_P); D3DPRIMITIVETYPE primTypes[numDraws] <name="Primitive Types">; }
+        t_P = Deref(Sec, Off + 0x44); t_pcSec = g_derefSec; t_pcOff = g_derefOff;
+        if (t_P >= 0 && numDraws > 0) { FSeek(t_P); uint primCounts[numDraws] <name="Primitive Counts">; }
+        t_P = Deref(Sec, Off + 0x3C); t_ixSec = g_derefSec; t_ixOff = g_derefOff;
+        if (t_P >= 0 && numDraws > 0) { FSeek(t_P); uint indexData[numDraws] <name="Index Data Pointers", format=hex>; }
+        if (g_decodeGeometry && DECODE_INDICES && t_P >= 0 && t_vcSec >= 0 && t_ptSec >= 0 && t_pcSec >= 0) {
+            for (t_i = 0; t_i < numDraws; t_i++) {
+                t_Q = Deref(t_ixSec, t_ixOff + 4 * t_i);
+                if (t_Q < 0) continue;
+                FSeek(t_Q);
+                DRAW_INDICES Draw(ReadUInt(SecPos(t_ptSec) + t_ptOff + 4 * t_i), ReadUInt(SecPos(t_pcSec) + t_pcOff + 4 * t_i), ReadUInt(SecPos(t_vcSec) + t_vcOff + 4 * t_i), wideIndices);
+            }
+        }
+    }
+    // Other node types (ndGroup, ndVisibility, ndShader2, ndShaderParam2, ndTransform, ndBlendShape2, ndBGPushBuffer, ndBSPBranch, ndBSPGroup, ndBGGroup, ndTerrain, ndScissor, nd2D): Fields from +0x30 untraced.
+    FSeek(nEnd);
+} RG_NODE <read=ReadNode>;
+
+string ReadNode(RG_NODE &N) {
+    local string pad = "";
+    local uint d;
+    for (d = 0; d < N.nDepth && d < 32; d++) pad += ". ";
+    return Str("%s%s @ +0x%X", pad, N.nType, N.nOff);
+}
+
+// The node tree in the game's order (node, its children, then its siblings), flattened; the depth shows as
+// leading dots. Explicit stack instead of recursion.
+local int   stSec[512]   <hidden=true>; // the walk's stack, shared by every rendergraph
+local uint  stOff[512]   <hidden=true>;
+local uint  stDepth[512] <hidden=true>;
+
+typedef struct (int Sec) {
+    local int   top <hidden=true> = 0, cs <hidden=true>;
+    local uint  r <hidden=true>, nr <hidden=true>, co <hidden=true>, visited <hidden=true> = 0, dep <hidden=true>;
+    local int64 A <hidden=true>, C <hidden=true>, rStart <hidden=true> = FTell();
+    local int   aSec <hidden=true>;
+    local uint  aOff <hidden=true>;
+    nr = ReadUInt(SecPos(Sec) + 0x28);
+    A = Deref(Sec, 0x24);
+    aSec = g_derefSec; aOff = g_derefOff;
+    // roots pushed in reverse so the first root comes out first
+    for (r = nr; r > 0 && A >= 0; r--) {
+        C = Deref(aSec, aOff + 4 * (r - 1));
+        if (C >= 0 && top < 512) { stSec[top] = g_derefSec; stOff[top] = g_derefOff; stDepth[top] = 0; top++; }
+    }
+    while (top > 0 && visited < MAX_NODES) {
+        top--;
+        cs = stSec[top]; co = stOff[top]; dep = stDepth[top];
+        FSeek(SecPos(cs) + co);
+        RG_NODE Node(cs, co, dep, Sec);
+        visited++;
+        C = Deref(cs, co + 0x18);              // sibling after the subtree
+        if (C >= 0 && top < 512) { stSec[top] = g_derefSec; stOff[top] = g_derefOff; stDepth[top] = dep; top++; }
+        C = Deref(cs, co + 0x14);              // first child next
+        if (C >= 0 && top < 512) { stSec[top] = g_derefSec; stOff[top] = g_derefOff; stDepth[top] = dep + 1; top++; }
+    }
+    if (FTell() < rStart) FSeek(rStart);
+} RG_NODES <read=Str("%u Nodes", this.visited)>;
+
+//--------------------------------------------------------------------
+// .stream (precompiled command data)
+//--------------------------------------------------------------------
+// Size-prefixed records; The walk below is read from the data and not traced.
+// In draw records (0x2E), dword 0 points at the pass's vertex declaration (VERTEX_DECL, 88 bytes) and dword 1 at an ndVertexBuffer2 stream record (STREAM_RECORD) matching what ndVertexBuffer2_Render sets.
+typedef struct {
+    uint firstCommand  <name="First Command", comment="Relocated -> .stream offset of the first command (0x24)">;
+    uint tailPointerA  <name="Tail Pointer A", comment="Relocated">;
+    uint tailPointersB[4];
+    uint Reserved;
+    uint commandCount1 <name="Command Count A">;
+    uint commandCount2 <name="Command Count B">;
+} STREAM_HEADER;
+
+typedef struct (uint nWords) {
+    local uint j <hidden=true>;
+    for (j = 0; j < nWords; j++) uint Word <format=hex>;
+} CMD_WORDS;
+
+typedef struct {
+    uint declaration  <name="Vertex Declaration", comment="-> VERTEX_DECL (pool asset)", format=hex>;
+    uint streamRecord <name="Stream Record", comment="-> ndVertexBuffer2 STREAM_RECORD", format=hex>;
+    uint Flags        <format=hex>;
+    uint pointerA     <name="Pointer A", format=hex>;
+    uint pointerB     <name="Pointer B", format=hex>;
+} CMD_DRAW <read=Str("draw: declaration +0x%X, stream record +0x%X", this.declaration, this.streamRecord)>;
+
+typedef struct {
+    ushort        CMDSize   <name="Command Size", comment="Total size including this 4-byte header">;
+    STREAM_OPCODE CMDOpcode <name="Opcode">;
+    ubyte         Unknown03 <format=hex>;
+    if (CMDSize > 4) {
+        if (CMDOpcode == OP_DRAW && CMDSize >= 24) CMD_DRAW  Draw;
+        else                                       CMD_WORDS Words((CMDSize - 4) / 4);
+        if (((CMDSize - 4) & 3) && CMDOpcode != OP_DRAW) ubyte Tail[(CMDSize - 4) & 3] <format=hex>;
+    }
+} STREAM_COMMAND <read=Str("0x%02X %s | %u bytes", this.CMDOpcode, EnumToString(this.CMDOpcode), this.CMDSize), optimize=false>;
+
+//--------------------------------------------------------------------
+// Section dispatcher
+//--------------------------------------------------------------------
+typedef struct (int IDX) {
+    local int    st       <hidden=true> = SecPool(IDX);
+    local int    asset    <hidden=true> = SecAsset(IDX);
+    local int64  Offset   <hidden=true> = SecPos(IDX);
+    local uint   Size     <hidden=true> = SecSize(IDX);
+    local string poolName <hidden=true> = ReadString(0x40 + 40 * st, 8);
+    local string Leaf     <hidden=true> = AssetLeaf(asset);
+    local string aType    <hidden=true> = AssetType(asset);
+    local string Kind     <hidden=true> = AssetKindLabel(aType);
+    local int    GPUSection <hidden=true>;
+    local uint   GPUSize <hidden=true>, levelSize <hidden=true>, p <hidden=true>;
+    local ushort commandSize <hidden=true>;
+    local ubyte  commandOpcode <hidden=true>;
+    local int64  T <hidden=true>;
+
+    FSeek(Offset);
+    if (st == 0) {
+        if (aType == "texture") {
+            TEXTURE_HEADER Header;
+            GPUSection = (asset >= 0 && asset < 8192) ? g_assetGpu[asset] : -1;
+            if (DECODE_TEXTURE_PIXELS && GPUSection >= 0) {
+                GPUSize   = SecSize(GPUSection);
+                levelSize = TiledLevelSize(Header.imageWidth, Header.imageHeight, Header.imageFormat);
+                if (levelSize > 0 && levelSize <= GPUSize) {
+                    FSeek(SecPos(GPUSection));
+                    DATA_BLOCK BaseMip(levelSize) <comment="Xbox 360 tiled, base mip first. Untile at block granularity, then swap bytes in 16-bit words; the result is PC-order DXT / L8 / ARGB.">;
+                }
+            }
+        }
+        else if (aType == "rendergraph") {
+            RENDERGRAPH_HEADER Header;
+            T = Deref(IDX, 0x2C);
+            if (T >= 0) { FSeek(T); RG_NAME_TABLE Names(g_derefSec); }
+            g_decodeGeometry = (ONLY_ASSET >= 0 && ONLY_ASSET == asset);
+            if (WALK_RENDERGRAPHS) RG_NODES Nodes(IDX);
+        }
+        else if (aType == "bboxhits")       { BBOXHITS_HEADER       Header;      }
+        else if (aType == "hkhits")         { HAVOKHITS_HEADER      Header;      }
+        else if (aType == "animation")      { ANIMATION_HEADER      Header;      }
+        else if (aType == "darkanim")       { DARKANIM_HEADER       Header;      }
+        else if (aType == "darkcharacter")  { DARKCHARACTER_HEADER  Header;      }
+        else if (aType == "darkpackage")    { DARKPACKAGE_ENTRY     Header;      }
+        else if (aType == "aipads")         { AIPADS_HEADER         Header;      }
+        else if (aType == "darkbackground") { DARKBACKGROUND_HEADER Header;      }
+        else if (aType == "glass")          { GLASS_HEADER          Header;      }
+        else if (aType == "DarkXUI")        { DARKXUI_HEADER        Header(IDX); }
+        else                                { DATA_BLOCK            Data(Size);  }
+    }
+    else if (st == 2 && WALK_STREAMS) {
+        STREAM_HEADER Header;
+        p = 0x24;
+        struct {
+            while (p + 4 <= Size) {
+                commandSize   = ReadUShort(Offset + p);
+                commandOpcode = ReadUByte(Offset + p + 2);
+                if (commandSize < 4 || commandSize > 0x200 || p + commandSize > Size) break;
+                FSeek(Offset + p);
+                STREAM_COMMAND Command;
+                p += commandSize;
+                if (commandOpcode == OP_END) break;
+            }
+        } STREAM_COMMANDS <name="Stream Commands">;
+    }
+    else { DATA_BLOCK Data(Size); }
+    FSeek(Offset + Size);
+} Section <read=Str("[%s] | #%d %s | <%s> | %u bytes", this.poolName, this.asset, this.Leaf, this.Kind, this.Size), optimize=false>;
+
+// Every section at its own address. Single-pool packages keep the tables after the payloads so the walk never seeks back past where it started.
+typedef struct {
+    local int64 Base <hidden=true> = FTell();
+    local uint  s <hidden=true>;
+    local int64 endP <hidden=true>, Tail <hidden=true> = 0;
+    for (s = 0; s < g_numSections; s++) {
+        if (SecPool(s) < 0 || SecPool(s) >= (int)g_numPools) {
+            Printf("WARNING: section %u has pool %d but the file declares %u pool(s); skipped.\n", s, SecPool(s) + 1, g_numPools);
+            continue;
+        }
+        FSeek(SecPos(s));
+        Section dataSection(s) <name="Data Section">;
+        endP = SecPos(s) + SecSize(s);
+        if (endP > Tail) Tail = endP;
+    }
+    if (Tail > Base) FSeek(Tail); else FSeek(Base);
+} SECTIONS <name="Sections">;
+
+//--------------------------------------------------------------------
+
+if (ReadUByte(0) == 0x78) {
+    Warning("Package is still zlib compressed; inflate it first.");
+    return -1;
+}
+if (ReadString(0, 4) != "CAFF") { Warning("Not a CAFF file."); return -1; }
+
+// Pool offsets, table positions, the relocation group index and each asset's sections.
+local uint  gi <hidden=true>, run <hidden=true>, a <hidden=true>;
+local int64 tp <hidden=true>;
+run = ReadUInt(0x38);
+for (gi = 0; gi < g_numPools && gi < 8; gi++) { poolOffsets[gi] = run; run += ReadUInt(0x40 + 40 * gi + 0x10); }
+tp = g_tablesPos + 4 + 4 * g_numAssets;
+g_strBase     = tp;
+g_sectionsPos = tp + ReadUInt(g_tablesPos);
+g_groupsPos   = g_sectionsPos + 14 * g_numSections + 12 * g_numBswGroups + 4 * g_numBsw;
+g_relocsPos   = g_groupsPos + 12 * g_numGroups;
+run = 0;
+for (gi = 0; gi < g_numGroups && gi < 16384; gi++) { g_groupFirst[gi] = run; run += ReadUInt(g_groupsPos + 12 * gi + 8); }
+for (a = 0; a < g_numAssets && a < 8192; a++) { g_assetData[a] = -1; g_assetGpu[a] = -1; }
+for (gi = 0; gi < g_numSections; gi++) {
+    a = SecAsset(gi);
+    if (a >= 8192) continue;
+    if (SecPool(gi) == 0 && g_assetData[a] < 0) g_assetData[a] = gi;
+    if (SecPool(gi) == 1 && g_assetGpu[a]  < 0) g_assetGpu[a]  = gi;
+}
+
+struct {
+    CAFF_HEADER Header;
+    FSeek(g_tablesPos);
+    ASSET_NAMES AssetNames(g_numAssets);
+    SECTION_ENTRY SectionIndex[g_numSections] <name="Section Index", optimize=false>;
+    if (g_numBswGroups > 0)           BYTESWAP_GROUP   ByteswapGroups[g_numBswGroups];
+    if (g_numBsw > 0)                 uint             Byteswaps[g_numBsw];
+    if (g_numGroups > 0)              RELOCATION_GROUP RelocationGroups[g_numGroups];
+    if (g_numRelocs > 0)              uint             RelocationOffsets[g_numRelocs] <name="Relocation Offsets", comment="Offset in the source section", format=hex>;
+    if (Header.numExtraEntries > 0)   EXTRA_DATA       ExtraData[Header.numExtraEntries];
+    SECTIONS SectionData;
+} CAFF <name="Perfect Dark Zero CAFF Package">;
+
+//--------------------------------------------------------------------

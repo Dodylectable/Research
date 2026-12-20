@@ -1,0 +1,402 @@
+//-------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: BSP29.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering id Software's id Tech 2 (Quake) BSP maps
+//  Category: Maps / Levels
+// File Mask: *.bsp
+//  ID Bytes: 1D 00 00 00
+//   History:
+//-------------------------------------------------------------------------------
+
+LittleEndian();
+#include "../Common.bt"
+
+local int  i        <hidden=true>;
+local int  j        <hidden=true>;
+local quad lumpBase <hidden=true>;
+
+//-------------------------------------------------------------------------------
+// Quake 1 BSP files have no ASCII magic — the first 4 bytes are the version
+// number as a little-endian uint32, which is 29 (0x1D) for retail Quake.
+// Following the version is a fixed array of 15 lump directory entries, each
+// being an (offset, length) pair pointing to a data section in the file.
+//
+// Key differences from BSP38/BSP46:
+//  - No IBSP magic prefix
+//  - Textures are MIPTEX data embedded directly in the BSP (not external)
+//  - Lightmaps are single-channel (greyscale), 1 byte per luxel
+//  - BSP nodes/leaves use short (short) for most indices — this is a major
+//    limit of the format that BSP2 later extended to int32
+//  - Clip nodes are used for collision (separate from the render tree)
+//  - No explicit brush/brushside lumps — brush info is implicit in clip nodes
+//  - Ambient sound levels are stored per-leaf (4 channels)
+//
+// Lump index order (fixed, 15 lumps):
+//   0  ENTITIES     Plain-text entity definitions (key/value pairs)
+//   1  PLANES       Splitting planes for the BSP tree
+//   2  TEXTURES     Embedded MIPTEX texture data + offset table
+//   3  VERTICES     World vertex positions (float[3])
+//   4  VISIBILITY   PVS (run-length encoded bit vectors)
+//   5  NODES        Internal BSP tree nodes (for rendering)
+//   6  TEXINFO      Texture axis vectors + miptex index per face
+//   7  FACES        Polygon face array
+//   8  LIGHTING     Greyscale lightmap data (1 byte/luxel)
+//   9  CLIPNODES    Collision BSP nodes (separate from render tree)
+//  10  LEAVES       BSP tree leaves (convex regions)
+//  11  MARKSURFACES Per-leaf face index list
+//  12  EDGES        Vertex index pairs defining edges
+//  13  SURFEDGES    Signed edge references per face (sign = winding)
+//  14  MODELS       Inline brush models (world + func_* entities)
+//
+// Struct size reference (for count = lumpLength / structSize):
+//   Plane       = 20 bytes
+//   Vertex      = 12 bytes
+//   Node        = 24 bytes
+//   TexInfo     = 40 bytes
+//   Face        = 20 bytes
+//   ClipNode    = 8  bytes
+//   Leaf        = 28 bytes
+//   MarkSurface = 2  bytes (ushort)
+//   Edge        = 4  bytes
+//   SurfEdge    = 4  bytes (int32)
+//   Model       = 64 bytes
+//-------------------------------------------------------------------------------
+
+//-------------------------------------------------------------------------------
+// Lump Directory
+//-------------------------------------------------------------------------------
+
+// There are 15 lumps in BSP29. These enum values are used as array indices.
+typedef enum <uint> {
+    LUMP_ENTITIES     = 0,
+    LUMP_PLANES       = 1,
+    LUMP_TEXTURES     = 2,
+    LUMP_VERTICES     = 3,
+    LUMP_VISIBILITY   = 4,
+    LUMP_NODES        = 5,
+    LUMP_TEXINFO      = 6,
+    LUMP_FACES        = 7,
+    LUMP_LIGHTING     = 8,
+    LUMP_CLIPNODES    = 9,
+    LUMP_LEAVES       = 10,
+    LUMP_MARKSURFACES = 11,
+    LUMP_EDGES        = 12,
+    LUMP_SURFEDGES    = 13,
+    LUMP_MODELS       = 14
+} BSP29_LUMP_ID;
+
+typedef struct {
+    uint Offset <name="Offset", comment="Byte offset from start of file">;
+    uint Length <name="Length", comment="Byte length of lump data">;
+} BSP29_LUMPENTRY <read=Str("Offset: %u | Length: %u", this.Offset, this.Length)>;
+
+//-------------------------------------------------------------------------------
+// File Header
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    uint Version <name="Version", comment="Must be 29 (0x1D) for Quake 1">;
+    BSP29_LUMPENTRY Lumps[15] <name="Lump Directory">;
+} BSP29_HEADER;
+
+//-------------------------------------------------------------------------------
+// Plane (LUMP 1)
+// Used as splitting planes in both the render BSP and the clip BSP.
+// Type encodes the dominant axis to allow fast side-of-plane tests.
+//-------------------------------------------------------------------------------
+
+typedef enum <uint> {
+    PLANE_X    = 0, // Axial, Aligned to X axis
+    PLANE_Y    = 1, // Axial, Aligned to Y axis
+    PLANE_Z    = 2, // Axial, Aligned to Z axis
+    PLANE_ANYX = 3, // Non-axial, Mostly X
+    PLANE_ANYY = 4, // Non-axial, Mostly Y
+    PLANE_ANYZ = 5  // Non-axial, Mostly Z
+} BSP29_PLANE_TYPE;
+
+typedef struct {
+    VEC3F Normals  <name="Normal",   comment="Plane normal vector (A, B, C in Ax+By+Cz=D)">;
+    float Distance <name="Distance", comment="D component: distance from origin along normal">;
+    BSP29_PLANE_TYPE Type <name="Type", comment="Dominant axis hint for fast rejection">;
+} BSP29_PLANE <read=Str("Normals: (%.2f %.2f %.2f) | Distance: %.2f", this.Normals.X, this.Normals.Y, this.Normals.Z, this.Distance)>;
+
+//-------------------------------------------------------------------------------
+// Miptex (LUMP 2 - embedded inside the texture lump)
+// Quake 1 stores textures directly in the BSP as MIPTEX structures.
+// Each texture has 4 mip levels. offsets[0] == 0 means texture data is external (in a WAD file)
+// Only the name is stored in the BSP in that case.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    char imageName[16] <name="Image Name",   comment="Texture name, null-padded to 16 bytes">;
+    uint imageWidth    <name="Image Width",  comment="Width at mip level 0 (Must be multiple of 16)">;
+    uint imageHeight   <name="Image Height", comment="Height at mip level 0 (Must be multiple of 16)">;
+    uint imageMipMapOffsets[4] <name="Image Mip Map Offsets",  comment="Byte offsets to each mip level from start of this struct. 0 = WAD-external">;
+
+    // Only parse pixel data if offsets are present (non-zero means embedded)
+    if (imageMipMapOffsets[0] != 0) {
+        local uint mip0Size = imageWidth * imageHeight;
+        byte Mip0[mip0Size]      <name="Mip 0 Pixels", hidden=true, comment="Full-res 8bpp indexed pixels">;
+        byte Mip1[mip0Size / 4]  <name="Mip 1 Pixels", hidden=true>;
+        byte Mip2[mip0Size / 16] <name="Mip 2 Pixels", hidden=true>;
+        byte Mip3[mip0Size / 64] <name="Mip 3 Pixels", hidden=true>;
+    }
+} BSP29_MIPTEX <read=Str("%s | Dimensions: %ux%u", this.imageName, this.imageWidth, this.imageHeight)>;
+
+// The texture lump begins with a count + offset table pointing to each MIPTEX within the lump, similar to a mini PAK/WAD structure.
+typedef struct {
+    local quad lumpStart = FTell();
+    uint texCount  <name="Texture Count">;
+    // Offsets are relative to the START of the texture lump, not the file.
+    int texOffsets[texCount] <name="Texture Offsets", comment="Relative to lump start. -1 = Absent">;
+
+    for (i = 0; i < texCount; i++) {
+        if (texOffsets[i] >= 0) {
+            FSeek(lumpStart + texOffsets[i]);
+            BSP29_MIPTEX Texture <name="Texture">;
+        }
+    }
+} BSP29_TEXTURELUMP <name="Texture Lump">;
+
+//-------------------------------------------------------------------------------
+// TexInfo (LUMP 6)
+// Defines how a texture is projected onto a face using two axis vectors.
+// UV = dot(vertex, axis) + offset  — standard Quake planar projection.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    VEC3F sAxis   <name="S Axis",   comment="World-space texture S (horizontal) projection axis">;
+    float sOffset <name="S Offset", comment="Horizontal texture offset in texels">;
+    VEC3F tAxis   <name="T Axis",   comment="World-space texture T (vertical) projection axis">;
+    float tOffset <name="T Offset", comment="Vertical texture offset in texels">;
+    uint mipTexIndex <name="MipTex Index", comment="Index into the texture lump's miptex array">;
+    uint Flags <comment="1 = Animated liquid surface (scrolling)">;
+} BSP29_TEXINFO;
+
+//-------------------------------------------------------------------------------
+// Face (LUMP 7)
+// A face is a convex polygon defined by a range of edges in the surfedge list.
+// Faces are the primary renderable unit in Quake.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    ushort planeIndex   <name="Plane Index", comment="Index into the planes lump">;
+    ushort side         <name="Side", comment="0 = face normal matches plane normal; 1 = opposite">;
+    int    firstEdge    <name="First Surf Edge", comment="Index into the surfedge lump">;
+    ushort edgeCount    <name="Edge Count", comment="Number of consecutive surfedge entries">;
+    ushort texInfoIndex <name="TexInfo Index", comment="Index into the texinfo lump">;
+    // Up to 4 lightmap styles per face (0xFF = no style / disabled)
+    VEC4SB lightStyles <name="Light Styles", comment="Animated light style indices; 0xFF = unused slot">;
+    int lightmapOffset <name="Lightmap Offset", comment="Byte offset into the lighting lump; -1 = no lightmap">;
+} BSP29_FACE;
+
+//-------------------------------------------------------------------------------
+// Node (LUMP 5)
+// Internal BSP tree node used for rendering. Children are node or leaf indices.
+// Negative child index = leaf: actual leaf index is -(child + 1).
+// Bounding boxes use short (shorts) — a BSP29 limit BSP2 later removed.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    uint  planeIndex <name="Plane Index", comment="Splitting plane index">;
+    VEC2SS children  <name="Children", comment="Front [0] and back [1]. Negative = leaf index: -(val+1)">;
+    VEC3SS boundingBoxMin   <name="Bounding Box Min", comment="AABB minimum XYZ (short, rounded to 16-unit grid)">;
+    VEC3SS boundingBoxMax   <name="Bounding Box Max", comment="AABB maximum XYZ">;
+    ushort firstFace <name="First Face", comment="Index into faces lump (for collision, not rendering)">;
+    ushort faceCount <name="Face Count", comment="Number of faces in this node">;
+} BSP29_NODE;
+
+//-------------------------------------------------------------------------------
+// ClipNode (LUMP 9)
+// A separate, simplified BSP used for collision detection (player/projectile
+// hulls). Leaves are represented by negative content values, not by a struct.
+// Content values (negative): -1=EMPTY, -2=SOLID, -3=WATER, -4=SLIME, -5=LAVA
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    uint planeIndex <name="Plane Index", comment="Splitting plane index">;
+    VEC2SS children <name="Children", comment="Positive = node index. | Negative = content value (SOLID etc.)">;
+} BSP29_CLIPNODE;
+
+//-------------------------------------------------------------------------------
+// Leaf (LUMP 10)
+// Convex regions at the leaves of the BSP tree. Each leaf stores a cluster
+// visibility offset and an ambient sound level for 4 channels.
+// Contents type determines the player's environment (water, slime, sky, etc.)
+//-------------------------------------------------------------------------------
+
+typedef enum <int> {
+    CONTENTS_EMPTY       = -1,
+    CONTENTS_SOLID       = -2,
+    CONTENTS_WATER       = -3,
+    CONTENTS_SLIME       = -4,
+    CONTENTS_LAVA        = -5,
+    CONTENTS_SKY         = -6,
+    CONTENTS_ORIGIN      = -7, // Not used at runtime; Removed by compiler.
+    CONTENTS_CLIP        = -8, // Clip brush (invisible solid)
+    CONTENTS_CURRENT_0   = -9,
+    CONTENTS_CURRENT_90  = -10,
+    CONTENTS_CURRENT_180 = -11,
+    CONTENTS_CURRENT_270 = -12,
+    CONTENTS_CURRENT_UP  = -13,
+    CONTENTS_CURRENT_DN  = -14
+} BSP29_CONTENTS;
+
+typedef struct {
+    BSP29_CONTENTS contents <name="Contents", comment="Environment type for this leaf">;
+    int visOffset <name="Vis Offset", comment="Byte offset into visibility lump; -1 = no PVS">;
+    VEC3SS boundingBoxMin <name="Bounding Box Minimum">;
+    VEC3SS boundingBoxMax <name="Bounding Box Maximum">;
+    ushort firstMarkSurface <name="First MarkSurface", comment="Index into marksurfaces lump">;
+    ushort markSurfaceCount <name="MarkSurface Count">;
+    // Ambient sound levels: 0=generic, 1=sky, 2=slime, 3=water
+    VEC4SB ambientLevels <name="Ambient Levels", comment="Volume 0-255 for 4 ambient sound channels">;
+} BSP29_LEAF;
+
+//-------------------------------------------------------------------------------
+// Edge (LUMP 12)
+// Each edge is a pair of vertex indices. Because edges are shared between faces
+// with potentially different windings, the surfedge list uses signed indices
+// to indicate direction: positive = v[0]->v[1], negative = v[1]->v[0].
+//-------------------------------------------------------------------------------
+
+typedef struct { VEC2US vertexIndex <name="Vertex Indices", comment="Indices into the vertex lump">; } BSP29_EDGE;
+
+//-------------------------------------------------------------------------------
+// Model (LUMP 14)
+// Describes an inline brush model. Model 0 is always the world geometry.
+// Models 1..N correspond to func_* entities (doors, platforms, etc.).
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    VEC3F boundingBoxMin <name="Bounding Box Minimum">;
+    VEC3F boundingBoxMax <name="Bounding Box Maximum">;
+    VEC3F Origin <comment="Origin used for rotating models">;
+    // BSP tree head nodes: [0]=render node, [1..3]=hull0/1/2 clip nodes
+    VEC4SI headNodes <name="Head Nodes", comment="[0]=render BSP root, [1-3]=collision hull roots">;
+    uint visLeafs <name="Vis Leafs", comment="Number of BSP leaves (not counting solid leaf 0)">;
+    uint firstFace <name="First Face", comment="Index into faces lump">;
+    uint faceCount <name="Face Count">;
+} BSP29_MODEL;
+
+//-------------------------------------------------------------------------------
+// Main Parse
+//-------------------------------------------------------------------------------
+
+struct {
+    BSP29_HEADER header <name="Header">;
+
+    // Validate version
+    if (header.Version != 29) { Warning("WARNING: Version is %u, expected 29. This may not be a valid BSP29 file.", header.version); }
+
+    // --- Lump 0: Entities ---
+    if (header.Lumps[0].Length > 0) {
+        FSeek(header.Lumps[0].Offset);
+        // Entity lump is a raw null-terminated text buffer — one big string
+        string entityData <name="Entity Data", comment="Plain-text Quake entity definitions">;
+    }
+
+    // --- Lump 1: Planes ---
+    if (header.Lumps[1].Length > 0) {
+        FSeek(header.Lumps[1].Offset);
+        local int planeCount <name="Plane Count"> = header.Lumps[1].Length / 20;
+        BSP29_PLANE planes[planeCount] <name="Planes", optimize=true>;
+    }
+
+    // --- Lump 2: Textures ---
+    if (header.Lumps[2].Length > 0) {
+        FSeek(header.Lumps[2].Offset);
+        BSP29_TEXTURELUMP textureLump <name="Textures">;
+    }
+
+    // --- Lump 3: Vertices ---
+    if (header.Lumps[3].Length > 0) {
+        FSeek(header.Lumps[3].Offset);
+        local int vertexCount <name="Vertex Count"> = header.Lumps[3].Length / 12;
+        VEC3F vertices[vertexCount] <name="Vertices", optimize=true>;
+    }
+
+    // --- Lump 4: Visibility ---
+    // Raw PVS data: run-length encoded bit vectors. No fixed struct — raw bytes.
+    if (header.Lumps[4].Length > 0) {
+        FSeek(header.Lumps[4].Offset);
+        byte visData[header.Lumps[4].Length] <name="Visibility Data", comment="RLE-compressed PVS bitfield clusters">;
+    }
+
+    // --- Lump 5: Nodes ---
+    if (header.Lumps[5].Length > 0) {
+        FSeek(header.Lumps[5].Offset);
+        local int nodeCount <name="Node Count"> = header.Lumps[5].Length / 24;
+        BSP29_NODE nodes[nodeCount] <name="Nodes", optimize=true>;
+    }
+
+    // --- Lump 6: TexInfo ---
+    if (header.Lumps[6].Length > 0) {
+        FSeek(header.Lumps[6].Offset);
+        local int texInfoCount <name="Texture Info Count"> = header.Lumps[6].Length / 40;
+        BSP29_TEXINFO texInfos[texInfoCount] <name="Texture Information", optimize=true>;
+    }
+
+    // --- Lump 7: Faces ---
+    if (header.Lumps[7].Length > 0) {
+        FSeek(header.Lumps[7].Offset);
+        local int faceCount <name="Face Count"> = header.Lumps[7].Length / 20;
+        BSP29_FACE faces[faceCount] <name="Faces", optimize=true>;
+    }
+
+    // --- Lump 8: Lighting ---
+    // Greyscale lightmap data — 1 byte per luxel, stored consecutively.
+    if (header.Lumps[8].Length > 0) {
+        FSeek(header.Lumps[8].Offset);
+        byte lightData[header.Lumps[8].Length] <name="Lighting Data", comment="1 byte/luxel greyscale lightmaps, packed consecutively">;
+    }
+
+    // --- Lump 9: ClipNodes ---
+    if (header.Lumps[9].Length > 0) {
+        FSeek(header.Lumps[9].Offset);
+        local int clipNodeCount <name="Clip Node Count"> = header.Lumps[9].Length / 8;
+        BSP29_CLIPNODE clipNodes[clipNodeCount] <name="Clip Nodes", optimize=true>;
+    }
+
+    // --- Lump 10: Leaves ---
+    if (header.Lumps[10].Length > 0) {
+        FSeek(header.Lumps[10].Offset);
+        local int leafCount <name="Leaf Count"> = header.Lumps[10].Length / 28;
+        BSP29_LEAF leaves[leafCount] <name="Leaves", optimize=true>;
+    }
+
+    // --- Lump 11: MarkSurfaces ---
+    // Simple ushort array — each leaf indexes a range of these to get its face list
+    if (header.Lumps[11].Length > 0) {
+        FSeek(header.Lumps[11].Offset);
+        local int markSurfCount <name="Mark Surface Count"> = header.Lumps[11].Length / 2;
+        ushort markSurfaces[markSurfCount] <name="Mark Surfaces", optimize=true, comment="Face indices referenced by leaves">;
+    }
+
+    // --- Lump 12: Edges ---
+    if (header.Lumps[12].Length > 0) {
+        FSeek(header.Lumps[12].Offset);
+        local int edgeCount <name="Edge Count"> = header.Lumps[12].Length / 4;
+        BSP29_EDGE edges[edgeCount] <name="Edges", optimize=true>;
+    }
+
+    // --- Lump 13: SurfEdges ---
+    // Signed int32 array. Positive = edge used forward | Negative = edge reversed.
+    if (header.Lumps[13].Length > 0) {
+        FSeek(header.Lumps[13].Offset);
+        local int surfEdgeCount <name="Surface Edge Count"> = header.Lumps[13].Length / 4;
+        int surfEdges[surfEdgeCount] <name="Surf Edges", optimize=true, comment="Signed edge refs per face. | Negative = reversed winding">;
+    }
+
+    // --- Lump 14: Models ---
+    if (header.Lumps[14].Length > 0) {
+        FSeek(header.Lumps[14].Offset);
+        local int modelCount <name="Model Count"> = header.Lumps[14].Length / 64;
+        BSP29_MODEL models[modelCount] <name="Models", optimize=true>;
+    }
+} BSP_29 <name="id Software id Tech 2 .BSP Version 29 Map">;
+
+//-------------------------------------------------------------------------------

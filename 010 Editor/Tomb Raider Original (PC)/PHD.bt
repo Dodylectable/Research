@@ -1,0 +1,437 @@
+//----------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: PHD.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering the original Tomb Raider I-III levels
+//  Category: Levels
+// File Mask: *.phd | *.tr2
+//  ID Bytes:
+//   History:
+//----------------------------------------------------------------------
+
+// TR1 (Version 0x20), TR2 (0x2D), TR3 (0xFF080038 / 0xFF180038) - Layout per the community TRosetta Stone.
+
+// Space: X Right, Y Down, Z Forward; 1024 units per floor square.
+// Room geometry is relative to the room's X / Z (Y is absolute).
+// Entities, cameras and lights are in world space.
+
+// The remaster keeps these files for gameplay and the original graphics switch;
+// HD rooms come from <LEVEL>.TRG, HD models from ITEM\<OBJECT>.TRM picked through <LEVEL>.MAP.
+
+// Mesh Trees: moveable.MeshTree indexes the int32 array; node i (1 -> meshCount-1) = {flags (1 pop, 2 push), DX, DY, DZ}, offsets from the parent mesh's origin.
+
+// Frames (ushort array, addressed in bytes by Animation.frameOffset and Moveable.frameOffset):
+//   bbox (6 x short: minX maxX minY maxY minZ maxZ), root offset (3 x short), [TR1: ushort value count] then one rotation per mesh.
+//   TR1: always two words, LOW word first, x y z 10 bits each (1024 per turn) packed as x << 20 | y << 10 | z.
+//   TR2/3: top 2 bits of the first word = axes: 0 = all three over two words (high word first), 1 / 2 / 3 = X / Y / Z only in one word (10 bits). Applied RotY * RotX * RotZ.
+//   Keyframe k of an animation sits at frameOffset + 2 * FrameSize * k (fixed-size slots); keyframes are frameRate ticks apart at 30 ticks per second.
+// An animation's frames run frameStart -> frameEnd; A moveable owns it's Animation up to the next higher first animation of any moveable.
+
+LittleEndian();
+#include "../Common.bt"
+
+local uint VERSION <hidden=true> = ReadUInt(0);
+local int  GAME    <hidden=true> = (VERSION == 0x20) ? 1 : (VERSION == 0x2D) ? 2 : 3;
+if (VERSION != 0x20 && VERSION != 0x2D && VERSION != 0xFF080038 && VERSION != 0xFF180038) Warning("Unknown version 0x%08X; Read as TR3.", VERSION);
+
+//----------------------------------------------------------------------
+
+//-----------------------------------------------------------------------
+// ROOMS
+//-----------------------------------------------------------------------
+
+typedef struct {
+    VEC3SS Position <comment="Room-relative X Z, absolute Y">;
+    short  Light    <comment="TR1/2: 0 bright -> 8191 dark | TR3: RGB555 tint">;
+    if (GAME >= 2) {
+        ushort Attributes <format=hex>;
+        short  Light2     <comment="TR2: second light | TR3: RGB555 color">;
+    }
+} TR_ROOM_VERTEX <read=Str("(%d, %d, %d)", Position.X, Position.Y, Position.Z)>;
+
+typedef struct {
+    VEC4US Quad;
+    ushort Texture <comment="Object texture index (TR3: bit 15 = double-sided)">;
+} TR_QUAD <read=Str("%u %u %u %u | %u", Quad.X, Quad.Y, Quad.Z, Quad.W, Texture)>;
+
+typedef struct {
+    VEC3US Face;
+    ushort Texture <comment="Object texture index (TR3: bit 15 = double-sided)">;
+} TR_TRIANGLE <read=Str("%u %u %u | %u", Face.X, Face.Y, Face.Z, Texture)>;
+
+typedef struct {
+    ushort adjoiningRoom <name="Adjoining Room">;
+    VEC3SS Normal;
+    VEC3SS Positions[4];
+} TR_PORTAL <read=Str("-> Room %u", adjoiningRoom)>;
+
+typedef struct {
+    ushort floorDataIndex <name="Floor Data Index">;
+    ushort boxIndex       <name="Box Index", comment="0xFFFF = none">;
+    ubyte  roomBelow      <name="Room Below", comment="255 = none">;
+    byte   Floor          <comment="x 256 units">;
+    ubyte  roomAbove      <name="Room Above", comment="255 = none">;
+    byte   Ceiling        <comment="x 256 units">;
+} TR_SECTOR;
+
+typedef struct {
+    VEC3SI Position;
+    if (GAME == 1) {
+        ushort Intensity;
+        uint   Fade;
+    } else if (GAME == 2) {
+        ushort Intensity1, Intensity2;
+        uint   Fade1, Fade2;
+    } else {
+        VEC3UB Color;
+        ubyte  Type;
+        uint   Intensity, Fade;
+    }
+} TR_LIGHT <comment="TR1 18 bytes | TR2/3 24">;
+
+typedef struct {
+    VEC3SI Position;
+    ushort Rotation <comment="65536 per turn (only multiples of 90 degrees)">;
+    if (GAME == 1) { ushort Intensity; }
+    else {
+        ushort Intensity1 <comment="TR3: color">;
+        ushort Intensity2;
+    }
+    ushort staticID <name="Static ID">;
+} TR_ROOM_STATIC <read=Str("Static %u", staticID)>;
+
+typedef struct {
+    int X, Z;
+    int YBottom    <comment="Lowest floor (largest y)">;
+    int YTop       <comment="Highest ceiling">;
+    uint dataWords <name="Data Words", comment="Size of the geometry block in ushorts">;
+    local int64 dataEnd <hidden=true> = FTell() + 2 * dataWords;
+
+    //---------------
+
+    short vertexCount <name="Vertex Count">;
+    TR_ROOM_VERTEX Vertices[vertexCount];
+
+    short quadCount <name="Quad Count">;
+    TR_QUAD Quads[quadCount];
+
+    short triangleCount <name="Triangle Count">;
+    TR_TRIANGLE Triangles[triangleCount];
+
+    short spriteCount <name="Sprite Count">;
+    struct {
+        short Vertex;
+        short Texture <comment="Sprite texture index">;
+    } Sprites[spriteCount];
+
+    FSeek(dataEnd);
+
+    //---------------
+
+    ushort portalCount <name="Portal Count">;
+    TR_PORTAL Portals[portalCount];
+
+    //---------------
+
+    ushort ZSectors <name="Z Sector Count">;
+    ushort XSectors <name="X Sector Count">;
+    TR_SECTOR Sectors[ZSectors * XSectors] <comment="Column-major: index = x * ZSectors + z">;
+
+    //---------------
+
+    short Ambient <comment="TR1/2: 0 bright .. 8191 dark">;
+    if (GAME >= 2) short Ambient2;
+    if (GAME == 2) short lightMode <name="Light Mode">;
+
+    ushort lightCount <name="Light Count">;
+    TR_LIGHT Lights[lightCount];
+
+    ushort staticCount <name="Static Count">;
+    TR_ROOM_STATIC Statics[staticCount];
+
+    //---------------
+
+    short alternateRoom <name="Alternate Room", comment="Flip-map state that replaces this room (-1 none)">;
+    short Flags <format=hex, comment="1 water, ...">;
+    if (GAME == 3) {
+        ubyte waterScheme <name="Water Scheme">;
+        ubyte Reverb;
+        ubyte Filler <hidden=true>;
+    }
+} TR_ROOM <read=Str("(%d, %d) | %d Vertices | %d Quads | %d Triangles", X, Z, vertexCount, quadCount, triangleCount)>;
+
+//-----------------------------------------------------------------------
+// MESHES (inside the mesh data block, at MeshPointers[i] bytes)
+//-----------------------------------------------------------------------
+
+typedef struct (uint meshIndex) {
+    local uint Index <hidden=true> = meshIndex;
+    VEC3SS Centre;
+    int    Radius;
+
+    short  vertexCount <name="Vertex Count">;
+    VEC3SS Vertices[vertexCount];
+
+    short  normalCount <name="Normal Count", comment="< 0: -n vertex lights instead of normals">;
+    if (normalCount > 0) VEC3SS Normals[normalCount];
+    else if (normalCount < 0) short Lights[-normalCount];
+
+    short texturedQuadCount <name="Textured Quad Count">;
+    TR_QUAD texturedQuads[texturedQuadCount] <name="Textured Quads">;
+
+    short texturedTriangleCount <name="Textured Triangle Count">;
+    TR_TRIANGLE texturedTriangles[texturedTriangleCount] <name="Textured Triangles">;
+
+    short coloredQuadCount <name="Colored Quad Count">;
+    TR_QUAD coloredQuads[coloredQuadCount] <name="Colored Quads", comment="Texture = palette index (TR2/3: low byte 8-bit, high byte 16-bit palette)">;
+
+    short coloredTriangleCount <name="Colored Triangle Count">;
+    TR_TRIANGLE coloredTriangles[coloredTriangleCount] <name="Colored Triangles">;
+} TR_MESH <read=Str("%d Vertices | %d + %d Faces", vertexCount, texturedQuadCount + texturedTriangleCount, coloredQuadCount + coloredTriangleCount)>;
+
+//-----------------------------------------------------------------------
+// TEXTURES
+//-----------------------------------------------------------------------
+
+typedef struct {
+    ubyte XFraction <comment="0 or 255 (0xFF = the pixel's far edge)">;
+    ubyte XPixel;
+    ubyte YFraction;
+    ubyte YPixel;
+} TR_UV <read=Str("(%u, %u)", XPixel, YPixel)>;
+
+typedef struct {
+    ushort Attribute  <comment="0 opaque | 1 alpha test | 2 additive (TR3)">;
+    ushort Tile       <comment="& 0x7FFF = texture page">;
+    TR_UV  Corners[4] <comment="Corner 4 is (0, 0) for triangles">;
+} TR_OBJECT_TEXTURE <read=Str("Tile %u | Attribute %u", Tile & 0x7FFF, Attribute)>;
+
+//-----------------------------------------------------------------------
+
+struct {
+    uint Version <format=hex, comment="0x20 TR1 | 0x2D TR2 | 0xFF080038 / 0xFF180038 TR3">;
+
+    //---------------
+
+    if (GAME >= 2) {
+        VEC3UB Palette[256]   <comment="6-bit RGB (x 4)">;
+        uint   Palette16[256] <format=hex>;
+    }
+
+    uint tileCount <name="Texture Tile Count">;
+    ubyte Tiles8[tileCount * 65536] <name="8-bit Tiles", comment="256 x 256 palette indices each">;
+    if (GAME >= 2) ubyte Tiles16[tileCount * 131072] <name="16-bit Tiles", comment="256 x 256 ARGB1555 each">;
+    uint Unused <hidden=true>;
+
+    //---------------
+
+    ushort roomCount <name="Room Count">;
+    TR_ROOM Rooms[roomCount] <optimize=false>;
+
+    uint floorDataCount <name="Floor Data Count">;
+    ushort FloorData[floorDataCount] <name="Floor Data">;
+
+    //---------------
+
+    uint meshDataWords <name="Mesh Data Words">;
+    local int64 meshDataStart <hidden=true> = FTell();
+    ushort meshData[meshDataWords] <name="Mesh Data", comment="TR_MESH records; see Meshes below">;
+
+    uint meshPointerCount <name="Mesh Pointer Count">;
+    uint meshPointers[meshPointerCount] <name="Mesh Pointers", format=hex, comment="Byte offsets into the mesh data">;
+
+    //---------------
+
+    uint animationCount <name="Animation Count">;
+    struct {
+        uint   frameOffset <comment="Bytes into Frames">;
+        ubyte  frameRate   <comment="Ticks per keyframe">;
+        ubyte  frameSize   <comment="ushorts per keyframe">;
+        ushort State;
+        int    Speed;
+        int    Acceleration <comment="16.16 fixed">;
+        ushort frameStart;
+        ushort frameEnd;
+        ushort nextAnimation;
+        ushort nextFrame;
+        ushort stateChangeCount;
+        ushort stateChangeOffset;
+        ushort animCommandCount;
+        ushort animCommand;
+    } Animations[animationCount] <comment="32 bytes (TR4/5: 40, with lateral speed / accel)">;
+
+    uint stateChangeCount <name="State Change Count">;
+    struct {
+        ushort State;
+        ushort dispatchCount;
+        ushort dispatchOffset;
+    } stateChanges[stateChangeCount] <name="State Changes">;
+
+    uint dispatchCount <name="Dispatch Count">;
+    struct {
+        short Low;
+        short High;
+        short nextAnimation;
+        short nextFrame;
+    } Dispatches[dispatchCount];
+
+    uint animCommandCount <name="Animation Command Count">;
+    short animCommands[animCommandCount] <name="Animation Commands">;
+
+    uint meshTreeCount <name="Mesh Tree Count">;
+    int meshTrees[meshTreeCount] <name="Mesh Trees", comment="Int32s: (Flags: 1 = pop, 2 = push, dx, dy, dz) per node">;
+
+    uint frameCount <name="Frame Count">;
+    ushort Frames[frameCount] <comment="Keyframes; see the header">;
+
+    //---------------
+
+    uint moveableCount <name="Moveable Count">;
+    struct {
+        uint   ID <comment="Object type (I-III Remastered: tomb<n>.dll OBJECT_NAMES[ID])">;
+        ushort meshCount;
+        ushort firstMesh;
+        uint   meshTree    <comment="Index into Mesh Trees">;
+        uint   frameOffset <comment="Bytes into Frames: The pose it is placed in">;
+        ushort Animation   <comment="First animation (0xFFFF = None)">;
+    } Moveables[moveableCount] <read=Str("ID %u | %u Meshes", ID, meshCount)>;
+
+    uint staticmeshCount <name="Static Mesh Count">;
+    struct {
+        uint   ID;
+        ushort Mesh;
+        short  Visibility[6];
+        short  Collision[6] <comment="minX maxX minY maxY minZ maxZ">;
+        ushort Flags <format=hex>;
+    } staticMeshes[staticmeshCount] <name="Static Meshes", read=Str("ID %u | Mesh %u", ID, Mesh)>;
+
+    //---------------
+
+    if (GAME <= 2) {
+        uint objectTextureCount <name="Object Texture Count">;
+        TR_OBJECT_TEXTURE objectTextures[objectTextureCount] <name="Object Textures">;
+    }
+
+    uint spriteTextureCount <name="Sprite Texture Count">;
+    struct {
+        ushort Tile;
+        VEC2UB UV;
+        VEC2US Dimensions <comment="Width, Height | (Pixels - 1) x 256 + 255">;
+        VEC4SS worldSpaceExtents <comment="Left, Top, Right Bottom">;
+    } spriteTextures[spriteTextureCount] <name="Sprite Textures">;
+
+    uint spriteSequenceCount <name="Sprite Sequence Count">;
+    struct {
+        int   ID;
+        short negativeLength;
+        short Offset;
+    } spriteSequences[spriteSequenceCount] <name="Sprite Sequences">;
+
+    uint cameraCount <name="Camera Count">;
+    struct {
+        VEC3SI Position;
+        short  Room;
+        ushort Flags <format=hex>;
+    } Cameras[cameraCount];
+
+    uint soundSourceCount <name="Sound Source Count">;
+    struct {
+        VEC3SI Position;
+        ushort soundID;
+        ushort Flags <format=hex>;
+    } soundSources[soundSourceCount] <name="Sound Sources">;
+
+    //---------------
+
+    uint boxCount <name="Box Count">;
+    if (GAME == 1) {
+        struct {
+            int   ZMin, ZMax, XMin, XMax <comment="World units">;
+            short trueFloor;
+            short overlapIndex;
+        } Boxes[boxCount] <comment="20 bytes">;
+    } else {
+        struct {
+            ubyte  ZMin, ZMax, XMin, XMax <comment="Sectors (x 1024)">;
+            short  trueFloor;
+            ushort overlapIndex;
+        } Boxes[boxCount] <comment="8 bytes">;
+    }
+
+    uint overlapCount <name="Overlap Count">;
+    ushort Overlaps[overlapCount];
+
+    if (GAME == 1) ushort Zones[boxCount * 6]  <comment="2 flip states x (ground 1, ground 2, fly) per box">;
+    else           ushort Zones[boxCount * 10] <comment="2 flip states x (ground 1-4, fly) per box">;
+
+    //---------------
+
+    uint animatedTextureWords <name="Animated Texture Words">;
+    ushort animatedTextures[animatedTextureWords] <name="Animated Textures", comment="Count, then per range: (n - 1), n object texture indices">;
+
+    if (GAME == 3) {
+        uint objectTextureCount <name="Object Texture Count">;
+        TR_OBJECT_TEXTURE objectTextures[objectTextureCount] <name="Object Textures">;
+    }
+
+    //---------------
+
+    uint entityCount <name="Entity Count">;
+    struct {
+        short  Type <comment="Moveable ID">;
+        short  Room;
+        VEC3SI Position;
+        short  Angle <comment="65536 per turn">;
+        short  Intensity1;
+        if (GAME >= 2) short Intensity2;
+        ushort Flags <format=hex, comment="0x0100 invisible | 0x3E00 activation mask">;
+    } Entities[entityCount] <read=Str("Type %d | Room %d", Type, Room), comment="TR1 22 bytes | TR2/3 24">;
+
+    ubyte lightMap[8192] <name="Light Map", comment="32 levels x 256 palette indices">;
+    if (GAME == 1) VEC3UB Palette[256] <comment="6-bit RGB (x 4)">;
+
+    //---------------
+
+    ushort cinematicFrameCount <name="Cinematic Frame Count">;
+    struct {
+        short TargetX, TargetY, TargetZ, PosZ, PosY, PosX, FOV, Roll;
+    } cinematicFrames[cinematicFrameCount] <name="Cinematic Frames">;
+
+    ushort demoDataCount <name="Demo Data Count">;
+    ubyte demoData[demoDataCount] <name="Demo Data">;
+
+    short soundMap[GAME == 1 ? 256 : 370] <name="Sound Map", comment="Sound ID -> sound details index (-1 none)">;
+
+    uint soundDetailCount <name="Sound Detail Count">;
+    struct {
+        short Sample;
+        short Volume;
+        short Chance
+        short Characteristics <format=hex>;
+    } soundDetails[soundDetailCount] <name="Sound Details">;
+
+    if (GAME == 1) {
+        uint  sampleBytes <name="Sample Bytes">;
+        ubyte Samples[sampleBytes] <comment="Concatenated RIFF WAVEs">;
+    }
+
+    uint sampleIndexCount <name="Sample Index Count">;
+    uint sampleIndices[sampleIndexCount] <name="Sample Indices", comment="TR1: byte offsets into Samples | TR2/3: indices into MAIN.SFX">;
+
+    if (FTell() != FileSize()) Warning("Stopped at 0x%X of 0x%X.", FTell(), FileSize());
+
+    //---------------
+
+    // Typed view of the mesh data (one per mesh pointer).
+    local int64 Here <hidden=true> = FTell();
+    local uint  m    <hidden=true>;
+    for (m = 0; m < meshPointerCount; m++) {
+        FSeek(meshDataStart + meshPointers[m]);
+        TR_MESH Meshes(m) <name=Str("Mesh %u", this.Index)>;
+    }
+    FSeek(Here);
+} PHD <name="Tomb Raider I-III .PHD | .TR2 Level">;
+
+//-----------------------------------------------------------------------

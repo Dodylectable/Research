@@ -26,7 +26,7 @@ typedef struct {
     ubyte  INDEXType    <name="INDEX Type",    comment="Check comments above in the template.">;
     char   Magic[3]     <comment="Always SER">;
     ushort INDEXVersion <name="INDEX Version", comment="The version of the INDEX">; INDEXVersionSwitch = INDEXVersion;
-    if (INDEXVersion == 3) { LittleEndian(); String referencedINDEX <name="Referenced INDEX", comment="The referenced INDEX that houses all file listings of the game">; }
+    if (INDEXVersion == 3) { LittleEndian(); PString32 referencedINDEX <name="Referenced INDEX", comment="The referenced INDEX that houses all file listings of the game">; }
     BigEndian();
     ushort INDEXCount <name="INDEX Count", comment="How many indices used by the game?">;
 } INDEX_HEADER <read=Str("INDEX Type: %u | INDEX Magic: %s | INDEX Version: %u | INDEX Count: %u", this.INDEXType, this.Magic, this.INDEXVersion, this.INDEXCount)>;
@@ -35,29 +35,29 @@ typedef struct {
 
 typedef struct {
     LittleEndian();
-    String INDEX    <name="Referenced INDEX File">;
-    String Resource <name="Referenced Resources File">;
-} INDEX_LISTING <name="INDEX Listing", read=Str("INDEX: %s | Resources: %s", this.INDEX.ActualString, this.Resource.ActualString)>;
+    PString32 INDEX    <name="Referenced INDEX File">;
+    PString32 Resource <name="Referenced Resources File">;
+} INDEX_LISTING <name="INDEX Listing", read=Str("INDEX: %s | Resources: %s", this.INDEX.actualString, this.Resource.actualString)>;
 
 typedef struct {
     LittleEndian();
-    String INDEXFile <name="Referenced INDEX File", comment="A referenced file inside this INDEX">;
-} INDEX_LISTING_V2 <name="INDEX Listing", read=this.INDEXFile.ActualString>;
+    PString32 INDEXFile <name="Referenced INDEX File", comment="A referenced file inside this INDEX">;
+} INDEX_LISTING_V2 <name="INDEX Listing", read=this.INDEXFile.actualString>;
 
 typedef struct {
-    String Resource;
+    PString32 Resource;
     ushort ID;
 } RESOURCES_LISTING <name="Resources Listing", comment="List of all resources in this INDEX file",
-                     read=Str("Resource: %s | ID: %u", this.Resource.ActualString, this.ID)>;
+                     read=Str("Resource: %s | ID: %u", this.Resource.actualString, this.ID)>;
 
 typedef struct {
     uint   sharedResourcesIDPrimary   <name="Shared Resources ID (Primary)">;
     ushort sharedResourcesIDSecondary <name="Shared Resources ID (Secondary)">;
     ushort sharedResourcesIDTertiary  <name="Shared Resources ID (Tertiary)">;
     LittleEndian();
-    String sharedResource             <name="Shared Resource">;
+    PString32 sharedResource             <name="Shared Resource">;
 } SHARED_RESOURCES_LISTING <name="Shared Resources Listing", comment="List of all shared resources in this INDEX file",
-                            read=Str("Shared Resource: %s", this.sharedResource.ActualString)>;
+                            read=Str("Shared Resource: %s", this.sharedResource.actualString)>;
 
 //-----------------------------------------------------------------------------------------------
 

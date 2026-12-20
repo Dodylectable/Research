@@ -1,0 +1,280 @@
+//------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: BWM.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering VOID Engine's map format
+//  Category: Maps / Levels
+// File Mask: *.bwm
+//  ID Bytes: 42 57 4D 31
+//   History: 
+//------------------------------------------------------------------
+
+LittleEndian();
+#include "../Common.bt"
+
+typedef enum <ushort> {
+    D2_DOTO   = 21,
+    DEATHLOOP = 29,
+} GAME_VERSION;
+
+//-------------------------------------------------------------------------------------
+// GAME DETECTION (Read straight from the version field, No manual switch needed.)
+//-------------------------------------------------------------------------------------
+// 21: Dishonored 2 / Death of The Outsider (They are the same format) | 29: DEATHLOOP
+//-------------------------------------------------------------------------------------
+
+local ushort BWM_VERSION  <hidden=true> = ReadUShort(4);
+local uint   IS_DEATHLOOP <hidden=true> = (BWM_VERSION == 29);
+
+typedef struct {
+    char         Magic[4] <name="Magic",     comment="Should be BWM1">;
+    GAME_VERSION Version  <name="Version",   comment="21: Dishonored 2 / Death of The Outsider | 29: DEATHLOOP">;
+    ushort       unknownA <name="Unknown A", comment="Always 1">;
+    uint         unknownB <name="Unknown B", comment="Always 2">;
+} BWM_HEADER <read=Str("%s | Version %u (%s)", this.Magic, this.Version, this.Version == 29 ? "DEATHLOOP" : "Dishonored 2 / Death of The Outsider")>;
+
+//----------------------------------------------------------------------------------------
+// SHARED VERTEX BUFFERS
+//----------------------------------------------------------------------------------------
+// Positions and attributes are two PARALLEL arrays: attribute[i] belongs to position[i].
+// A mesh chunk is just a (byte offset, count) window into both.
+
+// Normals and tangents are signed bytes (-127 -> 127) so divide by 127 and not 255.
+// The 4th component of each is padding; Not a bitangent sign.
+//----------------------------------------------------------------------------------------
+
+typedef struct { VEC3F Positions; } BWM_POSITION <name="Vertex Positions">;
+
+typedef struct {
+    VEC2HF     UV1         <comment="Primary UV Map Coordinates">;
+    VEC2HF     UV2         <comment="Secondary UV Map Coordinates (Lightmap / Blend Mask)">;
+    VEC4SBN    Normals;
+    VEC4SBN    Tangents;
+    COLOR_RGBA vertexColor <name="Vertex Color", comment="Linear Colorspace", format=hex>;
+} BWM_VERTEX_ATTRIBUTES <name="Vertex Attributes">;
+
+typedef struct { ushort Index; } BWM_INDEX <name="Index">;
+
+//--------------------------------------------------------------------------------------------
+// INSTANCE MATRICES
+//--------------------------------------------------------------------------------------------
+// 3x4 row-major; The implicit fourth row is (0, 0, 0, 1).
+
+// The count here is instance count and not chunk count
+// matrices[i] is the world transform of instances and not meshes, I presumed that these were per-mesh and turns out they weren't lol
+//--------------------------------------------------------------------------------------------
+
+typedef struct { VEC4F Row1, Row2, Row3; } BWM_INSTANCE_MATRIX <name="Instance Matrix">;
+
+//--------------------------------------------------------------------------------------------
+// MESH CHUNK (41 bytes): A GPU draw call.
+//--------------------------------------------------------------------------------------------
+// Every field here is a slice descriptor into the shared buffers above.
+
+// Chunks turn out to be contiguous and in order (Each offset is exactly the running tally of the previous chunks). Use the offsets anyway.
+
+// The index values are chunk-local: Relative to the chunk's own vertex base and not to the global buffer.
+// Not a single index in any chunk is >= that chunk's VertexCount. Slice the vertices then use the indices raw. Don't add the vertex offset.
+//--------------------------------------------------------------------------------------------
+
+typedef struct {
+    uint  streamCount     <name="Stream Count",     comment="Always 2: the position stream and the attribute stream">;
+
+    uint  positionOffset  <name="Position Offset",  comment="Byte offset into the position buffer">;
+    uint  positionStride  <name="Position Stride",  comment="Always 12 (VEC3F)">;
+    uint  attributeOffset <name="Attribute Offset", comment="Byte offset into the attribute buffer">;
+    uint  attributeStride <name="Attribute Stride", comment="Always 20">;
+
+    uint  Sentinel        <name="Sentinel",         comment="Always 0x12345678. If this isn't here; Your stride is wrong.", format=hex>;
+
+    uint  indexOffset     <name="Index Offset",     comment="Byte offset into the index buffer">;
+    uint  indexCount      <name="Index Count",      comment="Raw Index Count, Divide by 3 for triangles">;
+    uint  vertexCount     <name="Vertex Count">;
+
+    uint  primitiveType   <name="Primitive Type",   comment="Always 3 (triangle list)">;
+    ubyte indexFormat     <name="Index Format",     comment="Always 1 (16-bit indices)">;
+} BWM_CHUNK <name="Mesh Chunk", read=Str("%u Vertices | %u Triangles | Vertex Offset: %u | Index Offset: %u", this.vertexCount, this.indexCount / 3, this.positionOffset / 12, this.indexOffset / 2 / 3)>;
+
+//--------------------------------------------------------------------------------------------
+// OBJECT: The scene description.
+//--------------------------------------------------------------------------------------------
+// An object binds one chunk to one material, one LOD, one mirror state, and a contiguous range of instances.
+
+// InstanceStart / InstanceEnd (the old "MaterialStart / MaterialEnd") are a half-open range into
+// the instance list. The objects tile [0, InstanceCount) exactly; No gaps or no overlaps
+// So: instance i belongs to the one object whose range contains it and that object supplies its chunk and its material.
+
+// One chunk is frequently referenced by several objects. Those are different material variants of the same mesh.
+// The placements never overlap (Zero shared matrices between co-chunk objects) so a chunk is genuinely a single-material.
+
+// Mirrored: It's exactly determinant(instanceMatrix) < 0. Verified against all 3263 instances
+// Zero mismatches. A negative-determinant transform inverts triangle winding so the engine needs to know
+// up front to flip the cull state. The matrix already contains the mirror; you don't apply it yourself.
+// This flag is why the same chunk gets two objects with the same material; One for the mirrored placements, one for the rest.
+//--------------------------------------------------------------------------------------------
+
+typedef struct {
+    PString32 propertyName <name="Property Name", comment="usestaticdecal">;
+    ubyte  unknownA[3];
+    uint   unknownB;
+    ubyte  unknownC[9];
+} BWM_OBJECT_PROPERTIES <name="Object Properties", read=this.propertyName.actualString>;
+
+typedef struct {
+    uint   instanceStart <name="Instance Start", comment="Half-open range into the instance list">;
+    uint   instanceEnd   <name="Instance End">;
+    uint   chunkIndex    <name="Chunk Index", comment="Which mesh to draw">;
+    ubyte  Mirrored      <name="Mirrored", comment="1: Determinant(Instance Matrix) < 0. Winding is inverted; Flip the cull state.">;
+
+    PString32 materialPath  <name="Material Path (Uncooked)", comment="Check master_resources.index for the cooked path">;
+
+    uint   LODLevel      <name="LOD Level", comment="0 or 1 in the samples">;
+
+    if (IS_DEATHLOOP) {
+        uint  Reserved       <name="Reserved", comment="Always 0">;
+        ubyte hasProperties  <name="Has Properties">;
+        if (hasProperties) BWM_OBJECT_PROPERTIES Properties;
+    }
+} BWM_OBJECT <name="Object", read=Str("%s | Chunk %u | Instance Range: (%u -> %u) | LOD: %u%s",
+                                      this.materialPath.actualString, this.chunkIndex,
+                                      this.instanceStart, this.instanceEnd, this.LODLevel,
+                                      this.Mirrored ? " | MIRRORED" : "")>;
+
+//--------------------------------------------------------------------------------------------
+// INSTANCE
+//--------------------------------------------------------------------------------------------
+// The world bounding box plus fade metadata. The transform isn't here; It lives in the matrix buffer at the top of the file indexed by the instance's own position in this list.
+
+// DEATHLOOP's FadeDistance takes clean values: 0, 30, 32, 40, 60, 64, 70, 80, 90, 100, 120, 200
+// Which is how you know the layout is right.
+//--------------------------------------------------------------------------------------------
+
+typedef struct {
+    VEC3F  bboxMin <name="World Bounding Box Minimum">;
+    VEC3F  bboxMax <name="World Bounding Box Maximum">;
+
+    if (IS_DEATHLOOP) {
+        ushort unknownA      <name="Unknown A", comment="Wide range, no pattern found">;
+        ushort unknownB     <name="Unknown B", comment="Wide range, no pattern found">;
+        short  Reserved     <name="Reserved", comment="Always -1">;
+        ubyte  LODBias      <name="LOD Bias", comment="0..4">;
+        float  fadeDistance <name="Fade Distance", comment="One of {0, 30, 32, 40, 60, 64, 70, 80, 90, 100, 120, 200}">;
+        uint   ID           <name="Instance ID", comment="Near-sequential">;
+    } else {
+        uint   ID           <name="Instance ID", comment="Near-unique. Opaque cook-time ID, not an index.", format=hex>;
+        short  Reserved     <name="Reserved", comment="Always -1">;
+    }
+} BWM_INSTANCE <name="Instance">;
+
+//--------------------------------------------------------------------------------------------
+// DEATHLOOP CULLING: A bounding volume hierarchy over the instances.
+//--------------------------------------------------------------------------------------------
+// instanceOrder is a permutation of 0 -> instanceCount-1.
+// Classic BVH trick: Rather than moving instances around you sort an index array so that every node's instances are contiguous and then a leaf is just a (start, end) slice of that array.
+// This is a pure runtime acceleration structure.
+//--------------------------------------------------------------------------------------------
+
+typedef struct {
+    int   rangeStart <name="Range Start", comment="Leaf payload: a slice of the instance order array">;
+    int   rangeEnd   <name="Range End">;
+    VEC3F bboxMin    <name="Node Bounding Box Minimum">;
+    VEC3F bboxMax    <name="Node Bounding Box Maximum">;
+    int   childA     <name="Child A", comment="Interior payload: Child node indices. Negative on leaves.">;
+    int   childB     <name="Child B">;
+} BWM_BVH_NODE <name="BVH Node", read=Str("children %d, %d", this.ChildA, this.ChildB)>;
+
+//----------------------------------------------------------------------------------------------------
+// UNKNOWN ENTRIES: None of the games had this stored but we parse it to avoid any desynchronization.
+//----------------------------------------------------------------------------------------------------
+
+typedef struct {
+    uint Unknown   <name="Unknown">;
+    uint itemCount <name="Item Count">;
+    if (itemCount > 0) uint Items[itemCount];
+} BWM_UNKNOWN_ENTRY <name="Unknown Entry">;
+
+//--------------------------------------------------------------------------------------------
+// INSTANCE GROUPS: Streaming / Visibility Nuckets.
+//--------------------------------------------------------------------------------------------
+// Every instance appears in exactly one group.
+// Lots of groups are empty which is what a fixed-size cell grid looks like when most cells are void.
+//--------------------------------------------------------------------------------------------
+
+typedef struct {
+    uint Size <name="Size">;
+    if (Size > 0) uint instanceIDs[Size] <name="Instance IDs">;
+} BWM_INSTANCE_GROUP <name="Instance Group", read=Str("%u Instances", this.Size)>;
+
+//------------------------------------------------------------------
+
+struct {
+    BWM_HEADER Header;
+
+    // ---- Shared buffers -------------------------------------------------------------------
+    uint positionBufferSize <name="Vertex Positions Buffer Size">;
+    if (positionBufferSize > 0) BWM_POSITION vertexPositions[positionBufferSize / 12];
+
+    uint attributeBufferSize <name="Vertex Attributes Buffer Size">;
+    if (attributeBufferSize > 0) BWM_VERTEX_ATTRIBUTES vertexAttributes[attributeBufferSize / 20];
+
+    uint indexBufferSize <name="Index Buffer Size">;
+    if (indexBufferSize > 0) BWM_INDEX Indices[indexBufferSize / 2];
+
+    uint matrixBufferSize <name="Instance Matrix Buffer Size">;
+    if (matrixBufferSize > 0) BWM_INSTANCE_MATRIX instanceMatrices[matrixBufferSize / 48];
+
+    // A sized block that is empty in the samples of each game I worked with. It sits exactly where a 32-bit index buffer would go:
+    // Which the format would need if any chunk ever exceeded 65535 vertices. The largest chunk in menu.bwm has 8442 so it never does.
+    uint reservedBlockSize <name="Reserved Block Size", comment="Always 0. Probably a 32-bit index buffer that's never needed.">;
+    if (reservedBlockSize > 0) ubyte reservedBlock[reservedBlockSize];
+
+    // ---- Tables ---------------------------------------------------------------------------
+    uint chunkCount <name="Chunk Count">;
+    if (chunkCount > 0) BWM_CHUNK Chunks[chunkCount] <optimize=false>;
+
+    uint objectCount <name="Object Count">;
+    if (objectCount > 0) BWM_OBJECT Objects[objectCount] <optimize=false>;
+
+    uint instanceCount <name="Instance Count", comment="Equals the instance matrix count">;
+    if (instanceCount > 0) BWM_INSTANCE Instances[instanceCount] <optimize=false>;
+
+    // ---- Culling --------------------------------------------------------------------------
+    if (IS_DEATHLOOP) {
+        uint instanceOrderCount <name="BVH Instance Order Count", comment="Equals the instance count">;
+        if (instanceOrderCount > 0) uint instanceOrder[instanceOrderCount] <name="BVH Instance Order", comment="(A permutation)">;
+
+        uint BVHNodeCount <name="BVH Node Count">;
+        if (BVHNodeCount > 0) BWM_BVH_NODE BVHNodes[BVHNodeCount] <optimize=false>;
+    }
+    else {
+        //=====================================================================================
+        // Dishonored 2 uses a small list of valid instance indices
+        // Best guess is special-cased instances: Always visible, never culled or portal-bound.
+        // Not sure so take it with a grain of salt.
+        //=====================================================================================
+        uint cullCount0 <name="Cull List 0 Count">;
+        uint cullCount1 <name="Cull List 1 Count">;
+        uint cullCount2 <name="Cull List 2 Count">;
+        uint cullCount3 <name="Cull List 3 Count">;
+
+        if (cullCount0 > 0) uint cullList0[cullCount0] <name="Cull List 0", comment="(Instance Indices)">;
+        if (cullCount1 > 0) uint cullList1[cullCount1] <name="Cull List 1", comment="(Instance Indices)">;
+        if (cullCount2 > 0) uint cullList2[cullCount2] <name="Cull List 2", comment="(Instance Indices)">;
+        if (cullCount3 > 0) uint cullList3[cullCount3] <name="Cull List 3", comment="(Instance Indices)">;
+    }
+
+    // ---- Unknown Entries (Empty in every known map) -----------------------------------------
+    uint unknownEntryCount <name="Unknown Entry Count", comment="0 in every sample of both games">;
+    if (unknownEntryCount > 0) BWM_UNKNOWN_ENTRY unknownEntries[unknownEntryCount] <optimize=false>;
+
+    // ---- Instance Groups ---------------------------------------------------------------------
+    uint instanceGroupCount <name="Instance Group Count">;
+    if (instanceGroupCount > 0) BWM_INSTANCE_GROUP instanceGroups[instanceGroupCount] <optimize=false>;
+
+    // ---- Tail ---------------------------------------------------------------------------------
+    uint Trailing <comment="Always 0">;
+} BWM <name="Arkane Studios VOID Engine .BWM World Map">;
+
+//------------------------------------------------------------------

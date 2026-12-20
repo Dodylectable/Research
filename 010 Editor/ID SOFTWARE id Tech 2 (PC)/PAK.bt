@@ -1,18 +1,21 @@
-//-------------------------------------------------------
+//-----------------------------------------------------------
 //--- 010 Editor Binary Template
 //
 //      File: PAK.bt
 //   Authors: Dodylectable
-//   Version: 1.0
-//   Purpose: Reverse engineering id Tech 2's PAK format
+//   Version: 1.1
+//   Purpose: Reverse engineering id Tech 2's archive format
 //  Category: Archives
 // File Mask: *.pak       | *.sin
-//  ID Bytes: 50 41 43 4B | 53 50 41 4B
+//  ID Bytes: 50 41 43 4B | 53 50 41 4B | 53 52 50 4B
 //   History: 
-//-------------------------------------------------------
+//-----------------------------------------------------------
 
-// PACK archives have file names fixed to 56 characters and must divide the file table size by 64 to get the file count
-// On the other hand SPAK archives file names are fixed to 120 chars and must divide the file table size by 128 instead
+// PACK archives have file names fixed to 56 characters and must divide the file table size by 64 to get the file count.
+// On the other hand SPAK archives file names are fixed to 120 chars and must divide the file table size by 128 instead.
+// SRPK archives use a string table and stores counts directly, file offsets are also absolute.
+
+//-----------------------------------------------------------
 
 typedef struct {
     char Magic[4]        <comment="PACK = QUAKE 1 & 2 etc. | SPAK = SiN">;
@@ -21,27 +24,60 @@ typedef struct {
 } PAK_HEADER <read=Str("Archive Magic: %s | File Table: %u | File Table Offset: %u", this.Magic, this.fileTableSize, this.fileTableOffset)>;
 
 typedef struct {
-    if (Header.Magic == "PACK") char fileName[56] <name="File Name",   comment="Fixed to 56 bytes">;
-    else char fileName[120]                       <name="File Name",   comment="Fixed to 120 bytes">;
-    uint fileOffset                               <name="File Offset", comment="Relative">;
-    uint fileSize                                 <name="File Size">;
+    if (Header.Magic == "PACK") char fileName[56]  <name="File Name",   comment="Fixed to 56 bytes">;
+    else                        char fileName[120] <name="File Name",   comment="Fixed to 120 bytes">;
+    uint fileOffset                                <name="File Offset", comment="Relative">;
+    uint fileSize                                  <name="File Size">;
 
     local uint64 currentPosition <hidden=true> = FTell();
     FSeek(fileOffset);
-    if (fileSize > 0) byte fileData[fileSize] <name="File Data">;
+    if (fileSize > 0) ubyte fileData[fileSize] <name="File Data">;
     FSeek(currentPosition);
-} PAK_ENTRY <read=Str("File: %s | File Size: %u bytes | File Offset: %u", this.fileName, this.fileSize, this.fileOffset)>;
+} PAK_ENTRY <read=Str("%s | File Size: %u bytes | File Offset: %u", this.fileName, this.fileSize, this.fileOffset)>;
+
+//-----------------------------------------------------------
+
+typedef struct {
+    char   Magic[8];
+    uint64 fileTableOffset   <name="File Table Offset",   comment="Where the file listings start">;
+    uint64 stringTableOffset <name="String Table Offset", comment="Where the file names start">;
+    uint   fileCount         <name="File Count">;
+    uint   stringTableSize   <name="String Table Size">;
+} SRPK_HEADER <read=Str("Archive Magic: %s | %u Files | File Table Offset: %u | String Table Offset %u", this.Magic, this.fileCount, this.fileTableOffset, this.stringTableOffset)>;
+
+typedef struct {
+    uint64 fileOffset     <name="File Offset",      comment="Absolute">;
+    uint   fileSize       <name="File Size">;
+    uint   fileNameOffset <name="File Name Offset", comment="Relative Offset">;
+
+    local string fileName <name="File Name"> = ReadString(g_SRPKStringTableOffset + fileNameOffset);
+
+    local uint64 currentPosition <hidden=true> = FTell();
+    FSeek(fileOffset);
+    if (fileSize > 0) ubyte fileData[fileSize] <name="File Data">;
+    FSeek(currentPosition);
+} SRPK_ENTRY <read=Str("%s | File Size: %u bytes | File Offset: %u", this.fileName, this.fileSize, this.fileOffset)>;
 
 //-------------------------------------------------------
 
 struct {
-    PAK_HEADER Header;
-    if (Header.Magic == "PACK") {
-        FSeek(Header.fileTableOffset);
-        PAK_ENTRY Files[Header.fileTableSize / 64] <optimize=false>;
-    } else if (header.Magic == "SPAK") {
-        FSeek(Header.fileTableOffset);
-        PAK_ENTRY Files[Header.fileTableSize / 128] <optimize=false>;
+    local string magicCheck <hidden=true> = ReadString(0, 4);
+
+    if (magicCheck == "PACK" || magicCheck == "SPAK") {
+        PAK_HEADER Header;
+        if (Header.Magic == "PACK") {
+            FSeek(Header.fileTableOffset);
+            PAK_ENTRY Files[Header.fileTableSize / 64] <optimize=false>;
+        } else if (Header.Magic == "SPAK") {
+            FSeek(Header.fileTableOffset);
+            PAK_ENTRY Files[Header.fileTableSize / 128] <optimize=false>;
+        }
+    } else if (magicCheck == "SRPK") {
+        local uint64 g_SRPKStringTableOffset <hidden=true> = 0;
+        SRPK_HEADER Header;
+        g_SRPKStringTableOffset = Header.stringTableOffset;
+        FSeek(Header.stringTableOffset); char stringTable[Header.stringTableSize] <name="String Table">;
+        FSeek(Header.fileTableOffset);   SRPK_ENTRY Files[Header.fileCount] <optimize=false>;
     }
 } PAK <name="id Software id Tech 2 .PAK Archive">;
 

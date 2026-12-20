@@ -1,0 +1,104 @@
+//-------------------------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: MUL.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Legacy of Kain: Defiance Remastered's streamed music / cinematic audio
+//  Category: Audio
+// File Mask: *.x64.mul
+//  ID Bytes:
+//   History:
+//-------------------------------------------------------------------------------------------------------
+
+// (MUL = Multiplexed: One block per video frame)
+
+// A music cue is <name>.mus (Sequence) + <name>.sam (Shared PCM16 sample bank) and optionally this <name>.x64.mul stream.
+// The streamer reads the 2048-byte header first then the rest in chunks (Splitting it into blocks):
+//     Type 0: Audio          - A 16-byte sub-header then IMA ADPCM, Split per channel into ring buffers.
+//     Type 1: Cinematic Data - Copied to the cutscene player (Only for streams flagged as cinematics in the header);
+//                              Never present in the music files checked so far.
+//     Type 2: Skipped.
+
+// Every block starts on a 16-byte boundary and each channel gets its own FMOD PCM16 stream at the header's sample rate and is mixed using the header's per-channel left/right gains.
+// The music files have exactly one audio block per 30 FPS frame; Alternating 1280 and 1536 samples per channel so they average 1470 (44100 / 30).
+
+LittleEndian();
+#include "../Common.bt"
+
+//-------------------------------------------------------------------------------------------------------
+
+//-------------------------------------------------------------------------------------------------
+// AUDIO FORMAT
+//-------------------------------------------------------------------------------------------------
+// Microsoft/WAV style IMA ADPCM, 4 bits per sample, In 36-byte mono blocks.
+// Blocks alternate between channels (Left, Right etc.) and the game decodes 64 samples per block
+// Which is what the header's sample count is based on (Samples * 36 / 64 = bytes per channel).
+//-------------------------------------------------------------------------------------------------
+
+typedef struct {
+    short Predictor <comment="First sample of the block / starting decoder value.">;
+    ubyte stepIndex <name="Step Index", comment="0-88 into the standard IMA step table.">;
+    FSkip(1); // Reserved
+    ubyte Nibbles[32] <comment="Low nibble first", format=hex>;
+} MUL_ADPCM_BLOCK <name="ADPCM Block", read=Str("Predictor %d | Step %u", this.Predictor, this.stepIndex)>;
+
+//-------------------------------------------------------------------------------------------------------
+
+
+typedef struct {
+    uint  sampleRate       <name="Sample Rate",         comment="44098 - 44100 Hz in the shipped files; Tuned per file to match the video length.">;
+    int   loopStart        <name="Loop Start",          comment="In samples. Negative = Don't loop. 0 = Loop the whole stream.">;
+    uint  sampleCount      <name="Sample Count",        comment="Per channel. Bytes per channel = Samples * 36 / 64.">;
+    uint  channelCount     <name="Channel Count",       comment="Up to 12; One mono ADPCM stream each.">;
+    uint  Unknown_10[4]    <name="Unknown", format=hex>;
+    uint  isCinematic      <name="Is Cinematic?",       comment="Non-Zero: Becomes the active cinematic stream and Type 1 blocks are fed to the cutscene player.">;
+    uint  hasCinematicData <name="Has Cinematic Data?", comment="Non-Zero: Type 1 blocks are fed to a cutscene player without taking over as the active cinematic.">;
+    uint  Unknown_28       <name="Unknown", format=hex, comment="0x800 in every file checked. The cinematic player overwrites this at runtime.">;
+    uint  Unknown_2C[2]    <name="Unknown", format=hex>;
+    float blockCount       <name="Block Count",         comment="Number of blocks / 30 FPS frames as a float. The cinematic player reuses this slot at runtime.">;
+    float leftGain[12]     <name="Left Gain",           comment="Per channel, 1.0 = Full. Stereo files: Channel 0 = 1.0 | Channel 1 = 0.0.">;
+    float rightGain[12]    <name="Right Gain",          comment="Per channel. Stereo files: Channel 0 = 0.0 | Channel 1 = 1.0.">;
+    ubyte reserved[2048 - 152] <name="Reserved", comment="Always Zero.">;
+} MUL_HEADER <read=Str("%u Hz | %u Channels | %u Samples (%.2f s) | %s", this.sampleRate, this.channelCount, this.sampleCount, this.sampleRate ? (float)this.sampleCount / this.sampleRate : 0, this.loopStart >= 0 ? "Loops" : "One-shot")>;
+
+//-------------------------------------------------------------------------------------------------------
+
+typedef enum <uint> {
+    AUDIO     = 0,
+    CINEMATIC = 1,
+    SKIP      = 2
+} MUL_BLOCK_TYPE;
+
+local uint g_ChannelCount <hidden=true> = 2;
+
+struct MUL_BLOCK;
+string ReadBlock(MUL_BLOCK &Block) {
+    if (Block.blockType == AUDIO) return Str("Audio | %u bytes | %u Samples per channel", Block.audioSize, (Block.audioSize / 36 / g_ChannelCount) * 64);
+    return Str("%s | %u bytes", EnumToString(Block.blockType), Block.blockSize);
+}
+
+typedef struct {
+    MUL_BLOCK_TYPE blockType <name="Block Type">;
+    uint           blockSize <name="Block Size", comment="Bytes after this 16-byte header.">;
+    uint           Reserved[2];
+
+    if (blockType == AUDIO) {
+        uint audioSize    <name="Audio Size", comment="ADPCM bytes for all channels; Always blockSize - 16.">;
+        uint Reserved2[3] <name="Reserved">;
+        if (audioSize % 36 == 0 && audioSize > 0) MUL_ADPCM_BLOCK Blocks[audioSize / 36] <optimize=true, comment="Alternating Channel 0, Channel 1, etc.">;
+        else if (audioSize > 0) ubyte audioData[audioSize] <name="Audio Data (Unexpected size)">;
+        if (blockSize > audioSize + 16) ubyte Extra[blockSize - audioSize - 16];
+    } else if (blockSize > 0) { ubyte Data[blockSize] <comment="Cinematic data (Type 1) isn't reversed yet.">; }
+    if (PaddingTo(FTell(), 16)) ubyte Padding[PaddingTo(FTell(), 16)];
+} MUL_BLOCK <read=ReadBlock>;
+
+//-------------------------------------------------------------------------------------------------------
+
+struct {
+    MUL_HEADER Header;
+    g_ChannelCount = Header.channelCount ? Header.channelCount : 1;
+    while (FTell() + 16 <= FileSize()) MUL_BLOCK Blocks;
+} MUL <name="Legacy of Kain: Defiance Remastered .X64.MUL Audio Stream">;
+
+//-------------------------------------------------------------------------------------------------------

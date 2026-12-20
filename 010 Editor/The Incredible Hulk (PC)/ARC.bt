@@ -1,39 +1,46 @@
-//---------------------------------------------------------
+//--------------------------------------------------------------------------
 //--- 010 Editor Binary Template
 //
 //      File: ARC.bt
-//   Authors: Dodylectable, ikskoks
+//   Authors: Dodylectable, ikskoks (Initial Research)
 //   Version: 1.0
-//   Purpose: Reverse engineering TIH's .ARC archive format
+//   Purpose: Reverse engineering The Incredible Hulk's .ARC archive format
 //  Category: Archives
 // File Mask: *.ARC
 //  ID Bytes: 
 //   History: 
-//---------------------------------------------------------
+//--------------------------------------------------------------------------
 
-// Xbox 360 variant has a difference where the footer is LE and everything else afterwards is BE
-// Then another integer in the file listing
+// Xbox 360 archives have a difference where the whole file is BE and carries an extra uint in the file listings
 
-typedef struct
-{
-    uint FooterOffset <comment="The offset of the footer", name="Archive Footer's Offset">;
-    FSeek(FooterOffset);
-    uint FileCount <comment="The number of files in the archive", name="Archive File Count">;
-} Footer <read=Str("%d Files", this.FileCount)>;
+typedef struct {
+    uint footerOffset <name="Footer Offset", comment="Absolute">;
+    FSeek(footerOffset);
+    uint fileCount    <name="File Count">;
+} ARC_FOOTER <read=Str("%u Files", this.fileCount)>;
 
-typedef struct
-{
-    uint FileIndex <comment="The index of the file", name="File Index">;
-    uint FileOffset <comment="The offset of the file", name="File Offset">;
-    uint FileSize <comment="The file's size", name="File Size">;
-    string FileListing <comment="File listing", name="File Listing">;
-    uint UnknownIntegerA <comment="Unknown, needs more research", name="Unknown Integer A", format=hex>;
-    uint UnknownIntegerB <comment="Unknown, needs more research", name="Unknown Integer B", format=hex>;
-} Files <name="Archive Files", read=Str("File: %s | File Index: %d | File Offset: %d | File Size: %d bytes", this.FileListing, this.FileIndex, this.FileOffset, this.FileSize)>;
+typedef struct {
+    uint   fileIndex     <name="File Index">;
+    uint   fileOffset    <name="File Offset", comment="Absolute">;
+    uint   fileSize      <name="File Size",   comment="Uncompressed">;
+    string fileName      <name="File Listing">;
+    uint   fileUnknownA  <name="Unknown A",   comment="File extension hash?", format=hex>;
+    uint   fileUunknownB <name="Unknown B",   comment="No idea what this is", format=hex>;
+    
+    local int64 currentPosition <hidden=true> = FTell();
+    FSeek(fileOffset);
+    if (fileSize > 0) {
+        FSeek(fileOffset);
+        byte fileData[fileSize] <name="File Data">;
+    }
+    FSeek(currentPosition);
+} ARC_ENTRY <read=Str("%u: %s | File Offset: %u | File Size: %u bytes", this.fileIndex, this.fileName, this.fileOffset, this.fileSize)>;
 
-struct
-{
-    Footer footer <comment="Archive footer", name="Archive Footer">;
-if (footer.FileCount > 0)
-    Files files[footer.FileCount] <comment="File entry", optimize=false, name="Archive Files">;
-} IncredibleHulkARC <comment="The Incredible Hulk .ARC Format", name="The Incredible Hulk .ARC Archive">;
+//--------------------------------------------------------------------------
+
+struct {
+    ARC_FOOTER Footer;
+    if (Footer.fileCount > 0) ARC_ENTRY Entries[Footer.fileCount] <optimize=false>;
+} ARC <name="The Incredible Hulk .ARC Archive">;
+
+//--------------------------------------------------------------------------

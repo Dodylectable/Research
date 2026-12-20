@@ -1,0 +1,446 @@
+//----------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: FORGE.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Ubisoft's Anvil(Next) Engine archives
+//  Category: Archives
+// File Mask: *.forge
+//  ID Bytes: 73 63 69 6D 69 74 61 72 00
+//   History: 
+//----------------------------------------------------------------------
+
+LittleEndian();
+
+local uint  g_Version          <hidden=true> = 0;
+local int64 g_DescriptorOffset <hidden=true> = -1;
+local int   g_EntryIndex       <hidden=true> = 0;
+local int64 g_MaxBlockEnd      <hidden=true> = 0;   // Highest real block end seen; Used to map trailing alignment to EoF.
+
+//-------------------------------------------------------------------------------------------------------------------------------
+// v25/26 FILEDATA block geometry. The block isn't (rawDataSize) bytes long: It opens with a fixed 440 byte lead-in and the index entry's Raw Data Size counts only the data region that follows it. Total on-disk size is therefore 440 + rawDataSize.
+//-------------------------------------------------------------------------------------------------------------------------------
+const int64 FILEDATA_LEADIN        <hidden=true> = 440; // Tag + Name + Zero fill + Header fields + Reserved tail
+const int64 FILEDATA_FIELDS_OFFSET <hidden=true> = 391; // Header fields always begin here, whatever the name length
+const int64 FILEDATA_FIELDS_END    <hidden=true> = 435; // End of the verified fields; A 5 byte reserved tail closes the lead-in
+
+//-------------------------------------------------------------------------------------------------------------------------------
+// Bounded search for the fastfile compression magic. Only ever used to bridge a few bytes of alignment (The data region can open with up to a handful of pad bytes before the first section), So the window stays tiny and the template stays fast. Section lengths themselves come from chunk table arithmetic, never from scanning.
+//-------------------------------------------------------------------------------------------------------------------------------
+// A genuine section always has the "chunked" flag set in readBufferSize (0x80008000 on LZO, 0x80040000 on Oodle). Checking it rejects false positives: Some metadata blocks quote the compression class tag as DATA, which would otherwise be mistaken for a
+// section and parsed into garbage.
+int IsCompressionSection(int64 Position) {
+    if (Position < 0 || Position + 15 > FileSize()) return 0;
+    if (ReadUInt64(Position) != 0x1004FA9957FBAA33) return 0;
+    return ((ReadUInt(Position + 11) & 0x80000000) != 0);
+}
+
+int64 FindCompressionMagic(int64 Start, int64 Limit) {
+    local int64 p = Start;
+    if (p < 0) return -1;
+    while (p + 8 <= Limit) {
+        if (IsCompressionSection(p)) return p;
+        p++;
+    }
+    return -1;
+}
+
+//-------------------------------------------------------------------------------------------------------------------------------
+// Compression Algorithm ID. A raw block is a nested "fastfile" container; Each compressed section opens with an 8 byte magic
+// 0x1004FA9957FBAA33. On disk (Little Endian) that lands byte-reversed as 33 AA FB 57 99 FA 04 10, It splits into:
+// uint8 version (0x33) + uint24 fastfileTag (0x57FBAA) + uint32 compressionClassTag (0x1004FA99). This 1-byte selector follows.
+// Early titles use the LZO family; Origins (v28) onward switched to Oodle (Kraken).
+//-------------------------------------------------------------------------------------------------------------------------------
+typedef enum <ubyte> {
+    COMPRESSION_LZO1X        = 0, // [AC4: Black Flag and All Games Prior]
+    COMPRESSION_LZO1X_H      = 1, // (Alternate Level)
+    COMPRESSION_LZO2A        = 2, //
+    COMPRESSION_LZO1C        = 5, //
+    COMPRESSION_OODLE_KRAKEN = 8  // [AC Origins / Odyssey / Valhalla etc. | R6S | GRW / GRB]
+} COMPRESSION_ALGORITHM;
+
+//----------------------------------------------------------------------------------------------------------------
+// Chunk Table Entry (Oodle-Era, compressedVersion >= 2). uncompressedSize is capped at readBufferSize for every
+// chunk except the final one, which carries the remainder.
+//----------------------------------------------------------------------------------------------------------------
+typedef struct {
+    uint uncompressedSize <name="Uncompressed Size">;
+    uint compressedSize   <name="Compressed Size">;
+} FORGE_COMPRESSED_BLOCK <read=Str("%u -> %u bytes", this.uncompressedSize, this.compressedSize)>;
+
+//----------------------------------------------------------------------------------------------------------------
+// Chunk Table Entry (LZO-Era, compressedVersion 1). Same pairing, 16-bit fields: The LZO read buffer is 0x8000
+// (32 KiB) so both sizes always fit a ushort. VERIFIED on AC1 / AC Brotherhood / ACR / PoP / AC4.
+//----------------------------------------------------------------------------------------------------------------
+typedef struct {
+    ushort uncompressedSize <name="Uncompressed Size">;
+    ushort compressedSize   <name="Compressed Size">;
+} FORGE_COMPRESSED_BLOCK_LZO <read=Str("%u -> %u bytes", this.uncompressedSize, this.compressedSize)>;
+
+//-------------------------------------------------------------------------------------------------------------------------------
+// Chunk Payload. THE KEY DETAIL: A chunk occupies compressedSize + 4 bytes on disk. The chunk table's Compressed Size counts the
+// compressed stream ONLY; A 4 byte terminator follows each chunk and is never included in the table.
+// On the LZO titles that terminator reads 00 11 00 00 - The canonical LZO1X end-of-stream marker. On Oodle it is opaque.
+// Missing these 4 bytes per chunk is what left "trailing data" at the end of every section and non-zero "section padding"
+// between sections: Both were real chunk terminators being mistaken for alignment.
+//-------------------------------------------------------------------------------------------------------------------------------
+typedef struct (uint chunkSize) {
+    local uint dataSize <hidden=true> = chunkSize;   // Struct parameters aren't members, so mirror it for the read string.
+    if (chunkSize > 0) ubyte compressedData[chunkSize] <name="Compressed Data">;
+    uint chunkTerminator <name="Chunk Terminator", comment="Not counted in Compressed Size; 0x00001100 = LZO1X End-of-Stream", format=hex>;
+} FORGE_CHUNK_PAYLOAD <read=Str("%u bytes + Terminator", this.dataSize)>;
+
+//-------------------------------------------------------------------------------------------------------------------------------
+// Compression Section. One compressed unit inside a raw block: Header + chunk table + one payload record per chunk.
+// The 8-byte magic splits into version (0x33) + fastfileTag (0x57FBAA) + classTag (0x1004FA99). readBufferSize's high bit is a
+// "chunked" flag; Its low 31 bits are the max uncompressed chunk (0x40000 = 256 KiB on Oodle, 0x8000 = 32 KiB on LZO).
+// The chunk count is uint32 on the Oodle layout and ushort on the LZO layout, which is why the two tables are split above.
+// Section end = table end + SUM(compressedSize + 4). That arithmetic now lands byte-exact on every sample, every version.
+//-------------------------------------------------------------------------------------------------------------------------------
+typedef struct (int64 sectionLimit) {
+    local int64 compressedSum   <hidden=true> = 0;
+    local int64 uncompressedSum <hidden=true> = 0;
+    local uint  chunkTotal      <hidden=true> = 0;
+    local uint  i               <hidden=true> = 0;
+
+    uint   Version     : 8                <comment="Always 0x33">;
+    uint   fastfileTag : 24               <name="Fast File Tag",         comment="0x57FBAA",   format=hex>;
+    uint   compressionClassTag            <name="Compression Class Tag", comment="0x1004FA99", format=hex>;
+    ushort compressedVersion              <name="Compressed Version",    comment="1: LZO-Era | 2: Origins | 3: Mirage">;
+    COMPRESSION_ALGORITHM compressionType <name="Compression Type">;
+    int    readBufferSize                 <name="Read Buffer Size",      comment="High bit = Chunked Flag; Low 31 bits = Max Uncompressed Chunk">;
+
+    if (compressedVersion >= 2) { // Oodle-Era: uint32 count, {uint32, uint32} table.
+        uint blockCount <name="Block Count">;
+        chunkTotal = blockCount;
+        if (blockCount > 0 && blockCount < 200000 && FTell() + (int64)blockCount * 8 <= sectionLimit) {
+            FORGE_COMPRESSED_BLOCK Chunks[blockCount] <name="Chunk Table", optimize=true>;
+            for (i = 0; i < blockCount; i++) {
+                compressedSum   += Chunks[i].compressedSize;
+                uncompressedSum += Chunks[i].uncompressedSize;
+            }
+            for (i = 0; i < blockCount; i++) { // One payload record per chunk (data + 4 byte terminator), Bounds-checked so a bad count can never overrun.
+                if ((int64)Chunks[i].compressedSize + 4 > sectionLimit - FTell()) break;
+                FORGE_CHUNK_PAYLOAD Chunk(Chunks[i].compressedSize) <name="Chunk">;
+            }
+        }
+    } else { // LZO-Era: ushort count, {ushort, ushort} table.
+        ushort blockCountLZO <name="Block Count">;
+        chunkTotal = blockCountLZO;
+        if (blockCountLZO > 0 && FTell() + (int64)blockCountLZO * 4 <= sectionLimit) {
+            FORGE_COMPRESSED_BLOCK_LZO ChunksLZO[blockCountLZO] <name="Chunk Table", optimize=true>;
+            for (i = 0; i < blockCountLZO; i++) {
+                compressedSum   += ChunksLZO[i].compressedSize;
+                uncompressedSum += ChunksLZO[i].uncompressedSize;
+            }
+            for (i = 0; i < blockCountLZO; i++) {
+                if ((int64)ChunksLZO[i].compressedSize + 4 > sectionLimit - FTell()) break;
+                FORGE_CHUNK_PAYLOAD Chunk(ChunksLZO[i].compressedSize) <name="Chunk">;
+            }
+        }
+    }
+} FORGE_COMPRESSION_SECTION <read=Str("%s | v%u | %u Chunk(s) | %Ld -> %Ld bytes | Max Chunk: %u", EnumToString(this.compressionType), this.compressedVersion, this.chunkTotal, this.uncompressedSum, this.compressedSum, this.readBufferSize & 0x7FFFFFFF)>;
+
+//-------------------------------------------------------------------------------------------------------------------------------
+// Compression Stream. A raw block is a nested archive holding SEVERAL compression sections back-to-back: A tiny stored preamble
+// section (a single 16 byte chunk) followed by the real payload. With the chunk terminators accounted for, each section ends
+// exactly where the next one begins, so the walk needs no scanning and no padding records at all.
+//-------------------------------------------------------------------------------------------------------------------------------
+typedef struct (int64 streamEnd) {
+    local int64 sectionPos <hidden=true> = FTell();
+    local int64 sectionEnd <hidden=true> = 0;
+    local int   sectionNum <hidden=true> = 0;
+
+    while (sectionPos >= 0 && sectionPos + 19 <= streamEnd) {
+        FSeek(sectionPos);
+        FORGE_COMPRESSION_SECTION Section(streamEnd) <name="Compression Section">;
+        sectionEnd = FTell();
+        sectionNum++;
+
+        if (sectionEnd <= sectionPos || sectionEnd >= streamEnd) break; // Done, or no forward progress.
+        if (!IsCompressionSection(sectionEnd)) break;                   // Next section must follow immediately.
+        sectionPos = sectionEnd;
+    }
+
+    // Should be empty on a healthy archive; Anything here means the section arithmetic disagreed with the index and is worth a look.
+    if (FTell() < streamEnd) ubyte unmappedTail[streamEnd - FTell()] <name="Unmapped Tail", comment="Expected to be empty">;
+} FORGE_COMPRESSION_STREAM <read=Str("%d Compression Section(s)", this.sectionNum)>;
+
+//-------------------------------------------------------------------------------------------------------------------------------
+// FILEDATA Block (v25/26). Fixed 440 byte lead-in, then dataSize bytes of data region:
+//   +0x00  "FILEDATA" tag
+//   +0x08  Null-terminated object name, then zero fill
+//   +391   Header fields (VERIFIED: blockSize == the index entry's Raw Data Size, UID == the paired descriptor UID)
+//   +435   5 byte reserved tail
+//   +440   Data region: Compression sections, or stored bytes on the GlobalMetaFile
+// Every block carries the full header - Including the small 104 byte records, whose data region still holds two real sections.
+//-------------------------------------------------------------------------------------------------------------------------------
+typedef struct (uint dataSize) {
+    local int64 blockStart <hidden=true> = FTell();
+    local int64 dataStart  <hidden=true> = blockStart + FILEDATA_LEADIN;
+    local int64 blockEnd   <hidden=true> = dataStart + dataSize;
+    local int64 leadIn     <hidden=true> = 0;
+    local int64 firstMagic <hidden=true> = -1;
+    local int64 scanLimit  <hidden=true> = 0;
+
+    char   Tag[8]     <name="Tag", comment="Always FILEDATA">;
+    string objectName <name="Object Name", comment="Null-terminated; Object name (Not unique, UID disambiguates)">;
+
+    leadIn = FTell() - blockStart;
+    if (leadIn < FILEDATA_FIELDS_OFFSET) ubyte namePadding[FILEDATA_FIELDS_OFFSET - leadIn] <name="Name Padding", comment="Zero fill; The header fields always start at +391">;
+
+    uint   contentHash  <name="Content Hash", comment="Per-object; Near-sequential within an archive", format=hex>;
+    uint   blockSize    <name="Block Size",   comment="Matches the index entry's Raw Data Size (data region only)">;
+    uint64 UID          <name="UID",          comment="64-bit resource hash, Matches the paired descriptor UID", format=hex>;
+    ubyte  Reserved[12] <name="Reserved",     comment="Always Zero">;
+    uint   unknownA     <name="Unknown A",    comment="Always 4">;
+    uint   unknownB     <name="Unknown B",    comment="Always 4">;
+    uint   unknownC     <name="Unknown C",    comment="Always 0">;
+    time_t buildTime    <name="Build Time",   comment="UNIX epoch build stamp">;
+    ubyte  headerTail[FILEDATA_LEADIN - FILEDATA_FIELDS_END] <name="Header Tail", comment="Reserved; Usually zero">;
+
+    // Data region. Opens on the first compression section, sometimes after a few bytes of alignment.
+    if (dataSize > 0) {
+        scanLimit = dataStart + 64;
+        if (scanLimit > blockEnd) scanLimit = blockEnd;
+        firstMagic = FindCompressionMagic(dataStart, scanLimit);
+
+        if (firstMagic >= 0) {
+            if (firstMagic > dataStart) ubyte dataAlignment[firstMagic - dataStart] <name="Data Alignment", comment="Pad before the first section">;
+            FORGE_COMPRESSION_STREAM Stream(blockEnd) <name="Compressed Sections">;
+        } else { ubyte fileData[dataSize] <name="File Data", comment="Stored / uncompressed (GlobalMetaFile)">; }
+    }
+} FORGE_FILEDATA_BLOCK <read=Str("%s | %Ld bytes total", this.objectName, this.blockEnd - this.blockStart)>;
+
+//----------------------------------------------------------------------------
+
+typedef struct {
+    string Magic                <comment="Always scimitar, Null-terminated 9 bytes string.">;
+    uint   Version              <name="Version", comment="25/26 Games pre-AC3 | 27 AC3/AC4 | 28 Origins | 29 Mirage">;
+    uint64 fileDataHeaderOffset <name="File Data Header Offset">;
+    if (Version <= 26) { uint   globalManifestID <name="Global Manifest ID", comment="Consistently 0x10">; }
+    else               { uint64 globalManifestID <name="Global Manifest ID", comment="Consistently 0x10">; }
+    uint64 Flags                <name="Flags", comment="Build / Engine Data, Version dependent", format=hex>;
+} FORGE_HEADER <read=Str("Scimitar Archive Version %u | File Data Header Offset: %u", this.Version, this.fileDataHeaderOffset)>;
+
+//--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+// File Data Header. Drives navigation; indexCount + indexTableOffset are the authoritative values. Two verified versions:
+//   v25/26 : 64 bytes.
+//   v27+   : 92 bytes - An extra uint at +0x10 shifts the nav fields by 4 and a descriptor-table pointer appears at +0x4C (That's how names are located; It reads -1 when the table is stripped as on Mirage).
+//--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+typedef struct {
+    local int64 descTableOffset <hidden=true> = -1;
+    if (g_Version <= 26) {
+        uint   totalFileCount        <name="Total File Count">;
+        uint   unknown1              <comment="Either 1 or 2", format=hex>;
+        uint64 Zero                  <hidden=true>;
+        int64  previousIndexBlock    <name="Previous Index Block", comment="-1: None (multi-block chaining)">;
+        uint   maxFileCount          <name="Max File Count",       comment="Index Capacity: Exact count on AC1; ~5000 cap otherwise">;
+        uint   unknown2              <format=hex>;
+        uint64 fileDataOffset        <name="File Data Offset",     comment="Points at the indexCount triple below (+40)">;
+        uint   indexCount            <name="Index Count",          comment="Authoritative record count">;
+        uint   unknown3              <format=hex>;
+        uint64 indexTableOffset      <name="Index Table Offset",   comment="Authoritative pointer to the index entries">;
+        int64  nextIndexBlock        <name="Next Index Block / End Marker", comment="-1: None">;
+    } else {
+        uint   totalFileCount        <name="Total File Count">;
+        uint   unknown1              <name="Unknown 1">;
+        uint64 zero                  <hidden=true>;
+        uint   newField              <name="New Field (v27+)",     comment="0 on AC4/Origins | 0xFFFFFFFF on Mirage", format=hex>;
+        int64  previousIndexBlock    <name="Previous Index Block", comment="-1: None">;
+        uint   maxFileCount          <name="Max File Count">;
+        uint   unknown2              <name="Unknown 2">;
+        uint64 fileDataOffset        <name="File Data Offset",     comment="Self-pointer to indexCount field">;
+        uint   indexCount            <name="Index Count",          comment="Authoritative record count">;
+        uint   unknown3              <name="Unknown 3">;
+        uint64 indexTableOffset      <name="Index Table Offset",   comment="Authoritative pointer to the index entries">;
+        int64  nextIndexBlock        <name="Next Index Block / End Marker", comment="-1 = none">;
+        uint   unknownA              <name="Unknown A">;
+        uint   unknownB              <name="Unknown B",            comment="Often maxFileCount-1">;
+        uint64 descriptorTableOffset <name="Descriptor Table Offset", comment="Names table; -1 when stripped (Mirage)">;
+        uint64 descriptorTableEnd    <name="Descriptor Table End">;
+        descTableOffset = descriptorTableOffset;
+    }
+} FORGE_FILEDATA_HEADER <name="File Data Header", read=Str("%u Files | Index Table Offset: %Lu | Descriptor Table Offset: %Ld", this.indexCount, this.indexTableOffset, this.descTableOffset)>;
+
+//-----------------------------------------------------------------------------------------------------------------------------------------------
+// Index Entry (Verified v25/26 Form): 16 bytes { uint64 offset, uint ID, uint size }.
+// Raw Data Size counts the DATA REGION ONLY - The block on disk is 440 + rawDataSize bytes (see FORGE_FILEDATA_BLOCK).
+// The object name is recovered inline from the "FILEDATA" tag that opens every raw block, which survives even when Ubisoft
+// strips the front name table as in AC Brotherhood / Revelations / PoP.
+//-----------------------------------------------------------------------------------------------------------------------------------------------
+typedef struct {
+    uint64 rawDataOffset <name="Raw Data Offset", comment="Absolute; Points at the FILEDATA tag">;
+    uint   fileDataID    <name="File Data ID",    comment="GlobalMetaFile = 16">;
+    uint   rawDataSize   <name="Raw Data Size",   comment="Data region only; Total block = 440 + this">;
+
+    // Object-Name Recovery: Peek the FILEDATA tag without moving the file pointer.
+    // (Names are object names and not file names - Many objects can share a name and are disambiguated by their UID / FileData ID.)
+    local string objectName <hidden=true> = "<No FILEDATA Header>";
+    if (rawDataOffset + 8 <= FileSize() && ReadString(rawDataOffset, 8) == "FILEDATA") {
+        objectName = ReadString(rawDataOffset + 8, 128);
+        if (Strlen(objectName) == 0) objectName = "Unnamed Data File";
+    }
+
+    // Inline Data Parser: Map the whole block (lead-in + data region) at its real position, then rewind.
+    local int64 blockTotal <hidden=true> = FILEDATA_LEADIN + (int64)rawDataSize;
+    if (rawDataOffset > 0 && rawDataOffset + blockTotal <= FileSize() && ReadString(rawDataOffset, 8) == "FILEDATA") {
+        local uint64 returnPosition <hidden=true> = FTell();
+        FSeek(rawDataOffset);
+        FORGE_FILEDATA_BLOCK FileDataBlock(rawDataSize) <name="File Data">;
+        FSeek(returnPosition);
+        if (rawDataOffset + blockTotal > g_MaxBlockEnd) g_MaxBlockEnd = rawDataOffset + blockTotal;
+    } else if (rawDataSize > 0 && rawDataOffset > 0 && rawDataOffset + rawDataSize <= FileSize()) {
+        local uint64 returnPositionB <hidden=true> = FTell();
+        FSeek(rawDataOffset);
+        ubyte fileData[rawDataSize] <name="File Data">;
+        FSeek(returnPositionB);
+        if (rawDataOffset + rawDataSize > g_MaxBlockEnd) g_MaxBlockEnd = rawDataOffset + rawDataSize;
+    }
+} FORGE_INDEX_ENTRY <read=Str("%s | ID: %u | Size: %u bytes | Offset: %Lu", this.objectName, this.fileDataID, this.rawDataSize, this.rawDataOffset), optimize=false>;
+
+//---------------------------------------------------------------------------------------------------------------------------------
+// Index Entry: AnvilNext (v27+), 20 bytes { uint64 offset, uint64 fileDataID, uint32 size }. Blocks are contiguous
+// (offset[i]+size[i] == offset[i+1]) and fileDataID is widened to 64-bit. There is no FILEDATA lead-in here: Raw Data Size IS the
+// whole block, so the compression sections start at the block's own offset (AC4-era LZO blocks carry an 8 byte prefix first).
+// Names come from the positionally paired 192-byte descriptor.
+//---------------------------------------------------------------------------------------------------------------------------------
+typedef struct {
+    uint64 rawDataOffset <name="Raw Data Offset">;
+    uint64 fileDataID    <name="File Data ID", comment="64-bit; GlobalMetaFile = 16">;
+    uint   rawDataSize   <name="Raw Data Size", comment="Whole block (no FILEDATA lead-in on v27+)">;
+
+    // Object name from the paired descriptor (descriptor[i].ObjectName) if a table exists. These are object
+    // names, not file names - many objects can share a name and are disambiguated by their UID.
+    local string objectName <hidden=true> = "Unnamed Data File / No Descriptor Table";
+    if (g_DescriptorOffset >= 0) {
+        local int64 namePos   <hidden=true> = g_DescriptorOffset + g_EntryIndex * 192 + 0x2C;
+        if (namePos + 1 <= FileSize()) {
+            objectName = ReadString(namePos, 128);
+            if (Strlen(objectName) == 0) objectName = "Unnamed Data File";
+        }
+    }
+    g_EntryIndex++;
+
+    if (rawDataSize > 0 && rawDataOffset > 0 && rawDataOffset + rawDataSize <= FileSize()) {
+        local uint64 returnPosition <hidden=true> = FTell();
+        local int64  blockEnd       <hidden=true> = rawDataOffset + rawDataSize;
+        local int64  scanLimit      <hidden=true> = rawDataOffset + 64;
+        if (scanLimit > blockEnd) scanLimit = blockEnd;
+
+        FSeek(rawDataOffset);
+        local int64 magicPos <hidden=true> = FindCompressionMagic(rawDataOffset, scanLimit);
+
+        if (magicPos >= 0) {
+            if (magicPos > rawDataOffset) ubyte blockPrefix[magicPos - rawDataOffset] <name="Block Prefix", comment="AC4-era LZO blocks only">;
+            FORGE_COMPRESSION_STREAM Stream(blockEnd) <name="Compressed Sections">;
+        } else { ubyte fileData[rawDataSize] <name="File Data", comment="Stored / uncompressed (GlobalMetaFile)">; }
+
+        FSeek(returnPosition);
+        if (blockEnd > g_MaxBlockEnd) g_MaxBlockEnd = blockEnd;
+    }
+} FORGE_INDEX_ENTRY_V27 <read=Str("%s | ID: %Lu | Size: %u bytes | Offset: %Lu", this.objectName, this.fileDataID, this.rawDataSize, this.rawDataOffset), optimize=false>;
+
+//--------------------------------------------------------------------------------------------
+// Descriptor / Name Table: 188 bytes. Sits directly after the index table when present (AC1)
+// Later 25/26 titles strip it but names are still recoverable from the FILEDATA tags above.
+//
+// AnvilNext Note: From AC3/AC4 onwards this record gains a UNIX timestamp (@ +0x28)
+// And a fixed-size name field (~char[128])
+//--------------------------------------------------------------------------------------------
+typedef struct {
+    uint   Size            <comment="Uncompressed; Matches the index entry's raw size">;
+    uint64 UID             <comment="64-bit Resource Hash", format=hex>;
+    uint64 Zero0           <hidden=true>;
+    uint64 Zero1           <hidden=true>;
+    uint   Ordinal         <name="Ordinal",     comment="1-based position in the table">;
+    uint   previousOrdinal <name="Previous Ordinal">;
+    uint   Unknown         <format=hex>;
+    time_t buildTime       <name="Build Time",  comment="UNIX epoch build stamp; Matches the block header's">;
+    char   objectName[144] <name="Object Name", comment="Null-padded; object name (Not unique, UID disambiguates)">;
+} FORGE_DESCRIPTOR <read=Str("%s | UID: 0x%LX | Size: %u bytes", this.objectName, this.UID, this.Size)>;
+
+//-----------------------------------------------------------------------------------------------------------------------
+// Descriptor / Name Table: AnvilNext (v27+), 192 bytes. VERIFIED on AC4/Origins.
+// Size matches the paired index entry exactly, UID is a separate content hash from the index fileDataID
+// Ordinals form a doubly-linked list; timestamp is a UNIX epoch (Populated on AC4, Zero on Origins), name is char[128].
+//-----------------------------------------------------------------------------------------------------------------------
+typedef struct {
+    uint   Size            <name="Size",              comment="Matches paired index entry size">;
+    uint64 UID             <name="UID",               comment="64-bit content hash (!= index fileDataID)", format=hex>;
+    uint64 zero0           <hidden=true>;
+    uint64 zero1           <name="Zero / Class Hash", format=hex>;
+    int    nextOrdinal     <name="Next Ordinal",      comment="-1 at Tail">;
+    int    previousOrdinal <name="Previous Ordinal",  comment="-1 at Head">;
+    uint   Unknown         <format=hex>;
+    time_t Timestamp       <name="Timestamp",         comment="UNIX Epoch; 0 when unset">;
+    char   objectName[128] <name="Object Name",       comment="Null-padded; object name (Not unique, UID disambiguates)">;
+    uint   Trailing[5]     <comment="Observed {4,0,0,4,X}">;
+} FORGE_DESCRIPTOR_V27 <read=Str("%s | UID: 0x%LX | Size: %u bytes", this.objectName, this.UID, this.Size)>;
+
+//----------------------------------------------------------------------------
+
+struct {
+    FORGE_HEADER Header;
+
+    if (Header.Magic != "scimitar") {
+        Warning("Not a Scimitar / Forge Archive (Magic Mismatch).");
+        return -1;
+    }
+
+    g_Version = Header.Version;
+
+    if (Header.fileDataHeaderOffset + 64 > FileSize()) {
+        Warning("File Data Header Offset (%Lu) is past EoF.", Header.fileDataHeaderOffset);
+        return -1;
+    }
+
+    FSeek(Header.fileDataHeaderOffset);
+    FORGE_FILEDATA_HEADER fileDataHeader;
+
+    local uint  indexCount      <hidden=true> = fileDataHeader.indexCount;
+    local int64 indexTableStart <hidden=true> = fileDataHeader.indexTableOffset;
+    local int   isV27           <hidden=true> = (g_Version >= 27);
+    local int   entrySize       <hidden=true> = isV27 ? 20 : 16;
+
+    if (indexTableStart <= 0 || indexTableStart + (int64)indexCount * entrySize > FileSize()) {
+        Warning("Index Table (@ %Lu, %u Entries) doesn't fit in the file.", indexTableStart, indexCount);
+        return -1;
+    }
+
+    if (indexCount > 0) { // Prime the descriptor lookup used by v27+ entries for inline names.
+        g_DescriptorOffset = -1;
+        g_EntryIndex = 0;
+        if (isV27 && fileDataHeader.descTableOffset > 0 && fileDataHeader.descTableOffset + 192 <= FileSize()) g_DescriptorOffset = fileDataHeader.descTableOffset;
+
+        FSeek(indexTableStart);
+        if (isV27) FORGE_INDEX_ENTRY_V27 Index[indexCount] <name="Index Table", optimize=false>;
+        else       FORGE_INDEX_ENTRY     Index[indexCount] <name="Index Table", optimize=false>;
+
+        // Descriptor / Name Table.
+        if (isV27) { // Located by the header pointer; Absent (-1) on stripped archives.
+            if (g_DescriptorOffset >= 0 && g_DescriptorOffset + (int64)indexCount * 192 <= FileSize()) {
+                FSeek(g_DescriptorOffset);
+                FORGE_DESCRIPTOR_V27 Descriptors[indexCount] <name="Descriptor Table", optimize=false>;
+            }
+        } else { // v25/26: AC1 descriptor table sits right after the index; Parse only when the first record's name field starts with a printable identifier.
+            local int64 descriptorStart <hidden=true> = indexTableStart + (int64)indexCount * 16;
+            local ubyte nameByte        <hidden=true> = (descriptorStart + 45 <= FileSize()) ? ReadByte(descriptorStart + 44) : 0;
+            local int   looksLikeName   <hidden=true> = (nameByte == '_') || (nameByte >= 'A' && nameByte <= 'Z') || (nameByte >= 'a' && nameByte <= 'z');
+            if (looksLikeName && descriptorStart + (int64)indexCount * 188 <= FileSize()) {
+                FSeek(descriptorStart);
+                FORGE_DESCRIPTOR Descriptors[indexCount] <name="Descriptor Table", optimize=false>;
+            }
+        }
+    }
+
+    // Coverage: Map the trailing alignment padding (highest block end -> EoF) so the file reads to completion.
+    // Remaining inter-block gaps are engine alignment; Blocks sit on 1 KiB / 2 KiB boundaries.
+    if (g_MaxBlockEnd > 0 && g_MaxBlockEnd < FileSize()) {
+        FSeek(g_MaxBlockEnd);
+        ubyte trailingPadding[FileSize() - g_MaxBlockEnd] <name="Trailing Bytes", comment="Alignment / Reserved Space to EoF; Not part of any file payload">;
+    }
+} FORGE <name="Ubisoft Anvil(Next) .forge Archive">;
+
+//----------------------------------------------------------------------------

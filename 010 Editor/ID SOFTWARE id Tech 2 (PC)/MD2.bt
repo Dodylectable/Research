@@ -76,26 +76,26 @@ typedef struct (int cmd) {
 //---------------------------------------------------------------------------------
 
 struct {
-    MD2_HEADER Header <name="Header", bgcolor=cLtBlue>;
+    MD2_HEADER Header <name="Header">;
 
     if (Header.skinCount > 0 && Header.offsetSkins > 0) {
         FSeek(Header.offsetSkins);
-        MD2_SKIN Skins[Header.skinCount] <optimize=false, bgcolor=cLtGreen>;
+        MD2_SKIN Skins[Header.skinCount] <optimize=false,>;
     }
 
     if (Header.UVCount > 0 && Header.offsetUVs > 0) {
         FSeek(Header.offsetUVs);
-        MD2_UV UVs[Header.UVCount] <name="UV Coordinates", optimize=false, bgcolor=cLtPurple>;
+        MD2_UV UVs[Header.UVCount] <name="UV Coordinates", optimize=false>;
     }
 
     if (Header.faceCount > 0 && Header.offsetFaces > 0) {
         FSeek(Header.offsetFaces);
-        MD2_FACE Faces[Header.faceCount] < optimize=false, bgcolor=cLtRed>;
+        MD2_FACE Faces[Header.faceCount] < optimize=false>;
     }
 
     if (Header.keyframeCount > 0 && Header.offsetFrames > 0) {
         FSeek(Header.offsetFrames);
-        MD2_FRAME Frames(Header.vertexCount)[Header.keyframeCount] < optimize=false, bgcolor=cLtYellow>;
+        MD2_FRAME Frames(Header.vertexCount)[Header.keyframeCount] < optimize=false>;
     }
     
     if (Header.GLCommandCount > 0 && Header.offsetGLCommands > 0) {
@@ -105,12 +105,12 @@ struct {
             while (true) {
                 currentCommand = ReadInt(FTell());
                 if (currentCommand == 0) {
-                    int EndToken <name="End Token", comment="0 = End of GL Commands">;
+                    int endToken <name="End Token", comment="0 = End of GL Commands">;
                     break;
                 }
                 GL_COMMAND_SEQUENCE Sequence(currentCommand);
             }
-        } GLCommands <name="GL Commands", bgcolor=cLtAqua>;
+        } GLCommands <name="GL Commands">;
     }
 } MD2 <name="id Software id Tech 2 .MD2 Model">;
 

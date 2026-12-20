@@ -33,11 +33,11 @@ typedef struct {
 
 typedef struct {
     BigEndian();
-    uint   resourceIndex             <name="Resource Index">;
+    uint   resourceIndex            <name="Resource Index">;
     LittleEndian();
-    String resourceType             <name="Resource Type">;
-    String resourceNameUncooked     <name="Resource Name (Uncooked)", comment="Referenced in DECL files">;
-    String resourceNameCooked       <name="Resource Name (Cooked)",   comment="This is in the actual archive">;
+    PString32 resourceType             <name="Resource Type">;
+    PString32 resourceNameUncooked     <name="Resource Name (Uncooked)", comment="Referenced in DECL files">;
+    PString32 resourceNameCooked       <name="Resource Name (Cooked)",   comment="This is in the actual archive">;
     BigEndian();
     uint64 resourceOffset           <name="Resource Offset">;
     uint   resourceSizeUncompressed <name="Resource Size (Uncompresed)">;
@@ -45,7 +45,7 @@ typedef struct {
     uint   useBits                  <name="Use Bits?">;
     ubyte  fileID                   <name="File ID">;
 } RESOURCES_ENTRY <name="File Entry", read=Str("ID: %u | %s | %s | File Offset: %u | File Size (Uncompressed): %u bytes",
-                                               this.resourceIndex, this.resourceType.ActualString, this.resourceNameUncooked.ActualString, this.resourceOffset, this.resourceSizeUncompressed)>;
+                                               this.resourceIndex, this.resourceType.actualString, this.resourceNameUncooked.actualString, this.resourceOffset, this.resourceSizeUncompressed)>;
 
 //-------------------------------------------------------------
 

@@ -1,0 +1,53 @@
+//-----------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: GTA_Archive.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Rockstar Games' GTA III/VC/SA archives
+//  Category: Archives / File Lists
+// File Mask: *.dir                  | *.img
+//  ID Bytes: None (III / Vice City) | 56 45 52 32 (San Andreas)
+//   History: 
+//-----------------------------------------------------------------------
+
+#include "../Common.bt"
+
+// Switch between "GTA3" (VC also works) and "GTASA" to parse properly!
+const string Game <hidden=true> = "GTASA";
+
+typedef struct { // San Andreas Only
+    char Magic[4];
+    uint fileCount <name="File Count">;
+} IMG_HEADER <read=Str("IMG %s | %u Files", this.Magic, this.fileCount)>;
+
+typedef struct { // Shared between all games
+    uint fileOffset   <name="File Offset", read=Sector>;
+    uint fileSize     <name="File Size", comment="Uncompressed", read=Sector>;
+    char fileName[24] <name="File Name">;
+
+    if (Game == "GTASA") {
+        local uint64 currentPosition  <hidden=true> = FTell();
+        local uint64 actualFileOffset <hidden=true> = fileOffset * 2048;
+        local uint64 actualFileSize   <hidden=true> = fileSize * 2048;
+
+        FSeek(actualFileOffset);
+        if (actualFileSize > 0) byte fileData[actualFileSize] <name="File Data">;
+        FSeek(currentPosition);
+    }
+} DIR_ENTRY <read=Str("(%s | Offset: %s | Size: %s bytes)", this.fileName,
+                      Sector(this.fileOffset), Sector(this.fileSize)), optimize=false>;
+
+//-----------------------------------------------------------------------
+
+struct {
+    if (Game == "GTASA") {
+        IMG_HEADER Header;
+        if (Header.fileCount > 0) DIR_ENTRY Entries[Header.fileCount];
+    } else {
+        local uint totalFileCount <hidden=true> = (FileSize() / 32);
+        DIR_ENTRY Entries[totalFileCount];
+    }
+} ARCHIVE <name="Rockstar Games GTA Trilogy .DIR/.IMG File List/Archive">;
+
+//-----------------------------------------------------------------------

@@ -1,0 +1,238 @@
+//---------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: BMD6Model.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering VOID Engine's skeletal model format
+//  Category: Models
+// File Mask: *.bmd6model
+//  ID Bytes: 42 54 52 49
+//   History: 
+//---------------------------------------------------------------------
+
+LittleEndian();
+#include "../Common.bt"
+
+//-----------------------------------------------------------------------------------
+// GAME DETECTION
+//-----------------------------------------------------------------------------------
+// DEATHLOOP has no file magic; It opens straight into the skeleton path.
+// Dishonored 2 uses "MM6@" as magic meanwhile Death of The Outsider uses "MM6B"
+// The same magic is repeated as an end marker at the very last 4 bytes of the file.
+//-----------------------------------------------------------------------------------
+
+local string FILE_MAGIC      <hidden=true> = ReadString(0, 4);
+local int    g_IsDishonored  <hidden=true> = (FILE_MAGIC == "MM6@" || FILE_MAGIC == "MM6B");
+local int    g_IsDishonored2 <hidden=true> = (FILE_MAGIC == "MM6@"); // D2 stores an extra hash per material; DoTO doesn't.
+
+//---------------------------------------------------------------------
+
+//------------------------------------------------------------------------------------
+// SKINNING / WEIGHT RELATED LOGIC
+//------------------------------------------------------------------------------------
+// Everything involving the weights, face sets and whatnot is covered in this section
+// Because there are a couple of extra things regarding them.
+//------------------------------------------------------------------------------------
+
+local int INFLUENCES_8 <hidden=true>;
+
+typedef struct {
+    ubyte Weight_1, Weight_2, Weight_3, Weight_4;
+    ubyte Index_1, Index_2, Index_3, Index_4;
+} BTRI_WEIGHTS_4 <read=Str("(W1: %u | W2: %u | W3: %u | W4: %u) - (ID1: %u | ID2: %u | ID3: %u | ID4: %u)",
+                           this.Weight_1, this.Weight_2, this.Weight_3, this.Weight_4, this.Index_1, this.Index_2, this.Index_3, this.Index_4)>;
+
+typedef struct {
+    ubyte Weight_1, Weight_2, Weight_3, Weight_4, Weight_5, Weight_6, Weight_7, Weight_8;
+    ubyte Index_1, Index_2, Index_3, Index_4, Index_5, Index_6, Index_7, Index_8;
+} BTRI_WEIGHTS_8 <read=Str("(W1: %u | W2: %u | W3: %u | W4: %u | W5: %u | W6: %u | W7: %u | W8: %u) - (ID1: %u | ID2: %u | ID3: %u | ID4: %u | ID5: %u | ID6: %u | ID7: %u | ID8: %u)",
+                           this.Weight_1, this.Weight_2, this.Weight_3, this.Weight_4, this.Weight_5, this.Weight_6, this.Weight_7, this.Weight_8,
+                           this.Index_1, this.Index_2, this.Index_3, this.Index_4, this.Index_5, this.Index_6, this.Index_7, this.Index_8)>;
+
+//---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+// SKINNING PALETTE
+//---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+// A GPU skinning palette descriptor. The engine uses it to build the bone matrix upload list for this sub-mesh's draw call without ever touching the vertex buffer.
+//
+//   boneIndexOffset  : Added on top of every per-vertex bone index byte, This is why bone indices appear to "loop back from zero"
+//                      The byte is a LOCAL index into a window of the skeleton that starts at this offset.
+//   boneIndexCount   : The size of that local window (== Max local bone index used + 1).
+//   boneUsageMask[8] : A 256-bit bitset of the ABSOLUTE bone indices this submesh actually skins to (Offset already applied). Bit N of word W maps to bone (W * 32) + N.
+//   boneMaskWordCount: Always 8   (The length of the array above in words)
+//   boneMaskBitCount : Always 256 (The length of the array above in bits)
+//
+// 256 bits is also the hard ceiling on the number of bones a skeletal mesh can address which is consistent with the bone indices being unsigned bytes plus an offset.
+//---------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+typedef struct {
+    uint boneIndexOffset   <name="Bone Index Offset",      comment="Add this to every per-vertex bone index byte to get the real skeleton bone ID">;
+    uint boneIndexCount    <name="Local Bone Index Count", comment="Size of this sub-mesh's local bone index window (max local index + 1)">;
+    uint boneUsageMask[8]  <name="Bone Usage Mask",        comment="256-bit bitset of the ABSOLUTE bone IDs this sub-mesh skins to. Bit n of word w = bone (w*32)+n.", format=binary>;
+    uint boneMaskWordCount <name="Bone Mask Word Count",   comment="Always 8">;
+    uint boneMaskBitCount  <name="Bone Mask Bit Capacity", comment="Always 256">;
+} BTRI_SKIN_PALETTE <name="Skinning Palette", read=Str("Offset: %u | Local Bones: %u", this.boneIndexOffset, this.boneIndexCount)>;
+
+//-------------------------------------------------------------------------------------------------------------
+// FACE SETS
+//-------------------------------------------------------------------------------------------------------------
+// All games use "face sets"; Which are mapped face ranges with IDs. They're used for the dismemberment system
+// On NPCs for example. For props, weapons and the player characters they resort to one set per submesh which
+// Covers all of it instead of segmentation, Since dismemberment doesn't happen on those.
+//-------------------------------------------------------------------------------------------------------------
+
+typedef struct {
+    uint faceSet_ID       <name="Face Set ID">;
+    uint faceSet_TriStart <name="Face Set Triangle Start", comment="Where the face set starts on the mesh">;
+    uint faceSet_TriCount <name="Face Set Triangle Count", comment="The range of face indices that are part of this face set">;
+} BTRI_FACE_SET <name="Face Set", read=Str("Face Set ID: %u | Face Set Start: %u | Face Set Count: %u", this.faceSet_ID, this.faceSet_TriStart, this.faceSet_TriCount)>;
+
+//---------------------------------------------------------------------
+
+typedef struct {
+    VEC2HF UV1;
+    VEC2HF UV2;
+} BTRI_UV <read=Str("(UV1: %f | %f) - (UV2: %f | %f)", this.UV1.X, this.UV1.Y, this.UV2.X, this.UV2.Y)>;
+
+typedef struct {
+    PString32 materialPath    <comment="Check master_resources.index for the cooked path", name="Material Path (Uncooked)">;
+    // Dishonored 2 stores a hash here. Death of The Outsider and DEATHLOOP don't.
+    if (g_IsDishonored2) uint materialPathHash <name="Material Path Hash", format=hex>;
+    uint materialMeshIndex <name="Material Mesh Index", comment="Corresponds with the order of submeshes in the file">;
+    uint vertexStart       <name="Vertex Start",        comment="Where the material starts on the mesh">;
+    uint vertexEnd         <name="Vertex End",          comment="Where the material ends on the mesh">;
+} BTRI_MATERIAL <read=Str("%s | Vertex Start: %u | Vertex End: %u", this.materialPath.actualString, this.vertexStart, this.vertexEnd)>;
+
+//-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+// ARK HELPERS (Dishonored 2 / Death of The Outsider Only)
+//-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+// This is a procedural helper-joint rig: The runtime description of the corrective / Pose-driven joints on a character's skeleton.
+// The data is stamped into every model bound to the same skeleton. (You'll find the same data identical byte-for-byte per a body + head model pair for example)
+//
+// Every node name follows the pattern: arkhelper<CLASS>_<driven bone name>; Strip the "arkhelper<N>_" prefix and you have the exact bone name in the companion EDGESKL file that the node drives.
+// THE SCHEMA IS FIXED PER CLASS. parameterCount; The exact parameter ID list and the value type of each ID are IDENTICAL across every instance of a given class; Only the floats change:
+//     arkhelper2: 34 parameters (14 instances)
+//     arkhelper3: 19 parameters (14 instances)
+//     arkhelper4: 40 parameters (19 instances)
+//     arkhelper5: 63 parameters ( 6 instances)
+//
+// The ID sequence is sparse (arkhelper4 skips 7 and 42) - The gaps are almost certainly non-float attributes on the node class that simply aren't serialized into this table.
+// The values are degrees for the rotational parameters. Across all 39 instances of arkhelper3/4/5, parameter 3 is componentwise <= parameter 4: They are a rotation limit min / max pair.
+// arkhelper2's parameter 2 is 1.0 on every instance (a weight/enable) and 4/5 form the driver's angular range with 10/11 clamping to -180/180.
+// The rest are corrective offsets across that range; A pose-space deformer expressed as a small driven-key table.
+//-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+typedef struct {
+    ushort parameterID <name="Parameter ID", comment="Index into the arkhelper class's attribute table">;
+    uint   valueType   <name="Value Type",   comment="0: Scalar (Only X is meaningful) | 1 = VEC3F">;
+    VEC3F  Value       <name="Value",        comment="Degrees for rotational parameters">;
+} ARK_HELPER_PARAMETER <read=Str("ID: %u | Type: %u | (%g, %g, %g)", this.parameterID, this.valueType, this.Value.X, this.Value.Y, this.Value.Z)>;
+
+typedef struct {
+    PString32 nodeName       <name="Node Name",       comment="arkhelper<class>_<driven bone name>">;
+    uint   parameterCount <name="Parameter Count", comment="Fixed by class: 2->34, 3->19, 4->40, 5->63">;
+    if (parameterCount > 0) ARK_HELPER_PARAMETER Parameters[parameterCount] <optimize=false>;
+} ARK_HELPER <name="ARK Helper", read=Str("%s | %u Parameters", this.nodeName.actualString, this.parameterCount)>;
+
+//---------------------------------------------------------------------
+
+typedef struct {
+    if (g_IsDishonored) char Magic[4] <name="Magic", comment="MM6@: Dishonored 2 | MM6B: Death of The Outsider">;
+    PString32 skeletonPath <name="Skeleton Path (Uncooked)", comment="Check master_resources.index for the cooked path">;
+
+    // CRC16 skeleton identity hash. Identical across every model that shares a skeleton.
+    if (skeletonPath.Length > 0) ushort skeletonID <name="Skeleton Hash", comment="Shared by every model on this skeleton.", format=hex>;
+
+    VEC3F modelBoundingBoxMinimum <name="Total Model Bounding Box Minimum">;
+    VEC3F modelBoundingBoxMaximum <name="Total Model Bounding Box Maximum">;
+    uint  meshCount               <name="Mesh Count">;
+} BTRI_HEADER <read=Str("Skeleton: %s | %u Meshes", this.skeletonPath.actualString, this.meshCount)>;
+
+typedef struct {
+    PString32 meshType     <name="Mesh Type",                comment="Logical slot name: 'head', 'body', 'body_02', ...">;
+    PString32 materialPath <name="Material Path (Uncooked)", comment="Check master_resources.index for the cooked path">;
+
+    // Unconfirmed but strongly patterned: A small per-sub-mesh enum tracking the kind of surface:
+    //   DEATHLOOP (Juliana): teeth: 5 | eye : 0 | eyelash: 0 | skin: 1 | hair: 1 | haircard: 1
+    //   D2/DoTO   (Billie) : teeth: 5 | eyes: 3 | lashes : 4 | skin: 1 | hair: 6 | stone: 10 | cloth: 0
+    // teeth==5 and skin==1 in BOTH games. Static .bmodel files store -1 here which reads like a "no category" sentinel.
+    // Best guess: A physical-material / surface-type ID used for gore, decals and impact FX routing. The value table is game-specific.
+    uint  subMeshCategory <name="Sub-Mesh Category", comment="Surface-type enum (UNCONFIRMED). teeth=5, skin=1 in both games. -1 on static meshes.">;
+
+    // Constant across every sample in both games. Cook-time flags of some sort.
+    ubyte unknownMeshHeaderValue_B <name="Unknown Mesh Header Value B", comment="Always 1", format=hex>;
+    uint  unknownMeshHeaderValue_C <name="Unknown Mesh Header Value C", comment="Always 2", format=hex>;
+
+    char   Magic[4]         <name="Magic", comment="Should be BTRI">;
+    ushort BTRIVersionMajor <name="BTRI Chunk Version Major", comment="Always 2">;
+    ushort BTRIVersionMinor <name="BTRI Chunk Version Minor", comment="Always 1">;
+
+    // Written twice back to back. Identical in every known file. The second is probably the declaration for a second vertex stream that these games never use separately.
+    uint   vertexDeclarationID           <name="Vertex Declaration ID (Mesh Flags)">;
+    uint   vertexDeclarationID_Secondary <name="Vertex Declaration ID (Secondary)">;
+
+    // Vertex Dequantization. Identity in every shipped asset (Positions cook to float, UVs to hfloat) but the engine still applies them despite being unutilized:
+    //     finalPosition = rawPosition * vertexPositionScale + vertexPositionBias
+    //     finalUV       = rawUV       * UVScale             + UVBias
+    // Non-identity values here would mean a compressed vertex declaration.
+    VEC3F  vertexPositionScale <name="Vertex Position Scale", comment="Unutilized, Always stored as (1, 1, 1)">;
+    VEC3F  vertexPositionBias  <name="Vertex Position Bias",  comment="Unutilized, Always stored as (0, 0, 0)">;
+    VEC2F  UVScale             <name="UV Scale",              comment="Unutilized, Always stored as (1, 1)">;
+    VEC2F  UVBias              <name="UV Bias",               comment="Unutilized, Always stored as (0, 0)">;
+
+    uint   vertexCount <name="Vertex Count">;
+
+    // Zero in every sample of both formats. Sits where counts for extra vertex streams (A second position stream) would go. Reserved.
+    uint   reservedStreamCounts[2] <name="Reserved Stream Counts", comment="Always 0">;
+
+    if (vertexCount > 0) {
+        VEC3F   Positions[vertexCount] <optimize=false>;
+        BTRI_UV UVs[vertexCount]       <optimize=false>;
+        VEC4SBN Normals[vertexCount]   <optimize=false>;
+        VEC4SBN Tangents[vertexCount]  <optimize=false>;
+
+        // Resolve the influence count from the declaration ID per game.
+        if (g_IsDishonored) INFLUENCES_8 = (vertexDeclarationID == 10);
+        else                INFLUENCES_8 = (vertexDeclarationID == 11);
+
+        if (INFLUENCES_8)   BTRI_WEIGHTS_8 Weights[vertexCount] <optimize=false>;
+        else                BTRI_WEIGHTS_4 Weights[vertexCount] <optimize=false>;
+    }
+
+    uint faceCount <name="Index Count", comment="Raw Index Count, Divide by 3 for triangles">;
+    if (faceCount > 0) VEC3US Triangles[faceCount / 3] <optimize=false>;
+
+    VEC3F meshBoundingBoxMinimum <name="Total Mesh Bounding Box Minimum">;
+    VEC3F meshBoundingBoxMaximum <name="Total Mesh Bounding Box Maximum">;
+
+    uint  subMeshReserved <name="Sub-Mesh Reserved", comment="Always 0", format=hex>;
+
+    uint  faceSetCount <name="Face Set Count">;
+    if (faceSetCount > 0) BTRI_FACE_SET faceSets[faceSetCount] <optimize=false>;
+
+    BTRI_SKIN_PALETTE skinPalette;
+} BTRI_MESH <name="Mesh", read=Str("%s | %u Vertices | %u Faces | %u Face Sets", this.meshType.actualString, this.vertexCount, this.faceCount / 3, this.faceSetCount)>;
+
+//---------------------------------------------------------------------
+
+struct {
+    BTRI_HEADER Header;
+    if (Header.meshCount > 0) BTRI_MESH Mesh[Header.meshCount] <optimize=false>;
+
+    uint materialCount <name="Material Count">;
+    if (materialCount > 0) BTRI_MATERIAL Material[materialCount] <optimize=false>;
+
+    // Dishonored 2 / Death of The Outsider: ARK Helper Data
+    if (g_IsDishonored) {
+        uint arkHelperCount <name="ARK Helper Count">;
+        if (arkHelperCount > 0) ARK_HELPER ArkHelpers[arkHelperCount] <optimize=false>;
+    }
+
+    // A single byte present in both games. Always 0 in every sample. Most likely a bool for an optional trailing chunk I've never seen populated.
+    ubyte trailingFlag <name="Trailing Flag", comment="Always 0.">;
+
+    // Dishonored 2 / Death of The Outsider close the file with the magic repeated.
+    if (g_IsDishonored) char endMagic[4] <name="File End Magic", comment="Repeats the file magic (MM6@ | MM6B)">;
+} BMD6MODEL <name="Arkane Studios VOID Engine .BMD6Model Skeletal Mesh">;
+
+//---------------------------------------------------------------------

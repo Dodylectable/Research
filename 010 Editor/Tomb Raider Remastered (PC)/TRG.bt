@@ -1,0 +1,105 @@
+//-------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: TRG.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering the Tomb Raider I-V Remastered HD level data
+//  Category: Levels
+// File Mask: *.TRG
+//  ID Bytes: 54 52 47 03
+//   History:
+//-------------------------------------------------------------------------------
+
+// <LEVEL>.TRG sits next to the original <LEVEL>.PHD/.TR2 (I-III) or the remaster's <LEVEL>.TR4/.TRC (IV-V) and replaces it's room rendering.
+// The game falls back to <LEVEL>.TEX (ushort count + ushort HD tile IDs) when there's no TRG and the section order is LoadTRG's.
+// HD rooms: One shared vertex/index buffer
+// Each room's mesh chunk (Same as the shader structure from TRM) give it the {start, count} index ranges per pass (Opaque / Alpha / Additive)
+// Drawn with the room's matrix (Positions are room-relative like the classic rooms).
+
+LittleEndian();
+#include "../Common.bt"
+
+typedef struct {
+    ubyte  materialID    <name="Material ID">;
+    ubyte  shatterIndex  <name="Shatter Index">;
+    FSkip(2); // Reserved
+    VEC4F  Parameters;
+    uint   opaqueStart   <name="Opaque Index Start">;
+    uint   opaqueCount   <name="Opaque Index Count">;
+    uint   alphaStart    <name="Alpha Index Start">;
+    uint   alphaCount    <name="Alpha Index Count">;
+    uint   additiveStart <name="Additive Index Start">;
+    uint   additiveCount <name="Additive Index Count">;
+} TRG_MESH_CHUNK;
+
+typedef struct {
+    uint   chunkCount <name="Chunk Count">;
+    TRG_MESH_CHUNK Chunks[chunkCount] <optimize=false>;
+
+    //---------------
+
+    ushort Flags      <name="Room Flags (OR'd into the room)", format=hex>;
+    FSkip(2); // Reserved
+
+    //---------------
+
+    uint   boxCount   <name="Placement Count">;
+    struct {
+        VEC3F Position;
+        VEC3F Size;
+        uint Value;
+    } Boxes[boxCount] <name="Placements">;
+} TRG_ROOM <read=Str("%u Chunks | %u Placements", this.chunkCount, this.boxCount)>;
+
+typedef struct {
+    VEC4SS Position <comment="Room-relative like classic rooms (X/Z from the room origin, Y absolute, W unused by the room shaders)">;
+    VEC4UB Normal   <comment="W component is the texture-array layer; L > 0 = TEX\\<Tiles[L-1]>.DDS (Animated runs use Layer + Frame)">;
+    VEC3UB Light    <comment="Baked light (Gamma 2.2)">;
+    ubyte  U        <comment="U component of the UV map stored as the W component of Light",        read=UByteToFloat>;
+    VEC3UB Color    <comment="Vertex color (Gamma 2.2)">;
+    ubyte  V        <comment="V component of the UV map stored as the W component of Vertex Color", read=UByteToFloat>;
+} TRG_VERTEX;
+
+//-------------------------------------------------------------------------------
+
+struct {
+    char   Magic[4];
+
+    //---------------
+
+    uint   sectorCount <name="Sector Color Count", comment="Total sectors of all rooms; 0 = Every sector gets 0xFF0000FF">;
+    uint   sectorColors[sectorCount * 6] <name="Per-Sector Colors", comment="6 per Sector", format=hex>;
+
+    //---------------
+
+    ubyte  sunInformation[24] <name="Sun Information", comment="SUN_INFO_HD">;
+    short  FXCount <name="FX Count", comment="Allocated as 28-byte records">;
+
+    //---------------
+
+    byte  fogBoxCount                 <name="Fog Box Count">;
+    byte  emitterCount                <name="Emitter Count">;
+    ubyte fogBoxes[fogBoxCount * 40]  <name="Fog Boxes">;
+    ubyte Emitters[emitterCount * 28] <name="Emitter Boxes", comment="(FX_BOX, 28 bytes; ID 1 = Snow; else Fireflies)">;
+
+    //---------------
+
+    uint roomCount <name="Room Count", comment="Matches the level's rooms (+1 = Sky Room)">;
+    TRG_ROOM Rooms[roomCount] <optimize=false>;
+
+    //---------------
+
+    uint   tileCount        <name="HD Tile Count">;
+    ushort Tiles[tileCount] <name="HD Tiles", comment="TEX\\<ID>.DDS">;
+    if (tileCount & 1) FSkip(2);
+
+    //---------------
+
+    uint indexCount  <name="Index Count">;
+    uint vertexCount <name="Vertex Count">;
+    VEC3UI     Indices[indexCount / 3] <optimize=false>;
+    TRG_VERTEX Vertices[vertexCount]   <optimize=false>;
+} TRG <name="Tomb Raider I-V Remastered .TRG HD Level">;
+
+//-------------------------------------------------------------------------------

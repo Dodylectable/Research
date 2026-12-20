@@ -1,0 +1,40 @@
+//------------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: ACTOR.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Tomb Raider: Angel of Darkness (Remastered)'s actor database
+//  Category: File Lists
+// File Mask: ACTOR.DB | ACTOR*.DB
+//  ID Bytes:
+//   History:
+//------------------------------------------------------------------------------------------
+
+// DATA\ACTOR.DB maps character keys of a level's CHARLOC / ACTOR nodes (RMX) to the character it spawns.
+// Then it loads the character's model (CHR) and then the animations (CAL) from the level
+// Game prioritizes loading the remastered models first via the DATA\CHAR folder first and if something goes wrong it falls back to the one in the level's GMX
+// 63 nodes (PODCREEP, LICKER, GAS_BAG, TRIFFID, BIOSUIT, ROPE, F_KNIGHT etc.) are original-only CHRs stored inside their level's GMX and don't have remastered assets
+
+LittleEndian();
+#include "../Common.bt"
+
+//------------------------------------------------------------------------------------------
+
+typedef struct {
+    int  Key          <comment="The node's Key Character">;
+    int  lifeMax      <name="Maximum Life">;
+    int  classID      <name="Class ID", comment="1 = The player (Lara)">;
+    int  cloneOf      <name="Clone of", comment="Key whose .CAL this actor plays">;
+    char Resource[16] <comment="CHR / CAL base name">;
+    int  Flags        <format=hex>;
+} ACTOR_ENTRY <read=Str("%d | %s | Life %d | Animations of %d", this.Key, this.Resource, this.lifeMax, this.cloneOf)>;
+
+//------------------------------------------------------------------------------------------
+
+struct {
+    uint actorCount <name="Actor Count">;
+    ACTOR_ENTRY Actors[actorCount];
+} ACTOR <name="Tomb Raider: Angel of Darkness (Remastered) ACTOR.DB Actor Database">;
+
+//------------------------------------------------------------------------------------------

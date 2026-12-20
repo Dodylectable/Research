@@ -1,0 +1,222 @@
+//---------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: RESOURCES.bt
+//   Authors: Dodylectable, tjoener
+//   Version: 1.0
+//   Purpose: Reverse engineering Wolfenstein II: The New Colossus' archive format
+//  Category: Archives
+// File Mask: *.resources
+//  ID Bytes: 49 44 43 4C
+//   History:
+//---------------------------------------------------------------------------------
+
+LittleEndian();
+
+//---------------------------------------------------------------------------------
+// STRING STUFF
+//---------------------------------------------------------------------------------
+// Entry strings take two hops; Dependency strings take one:
+//   entry type = strings[stringIndex[resourceStrings + resourceTypeString]] (resourceTypeString is always 0)
+//   entry name = strings[stringIndex[resourceStrings + resourceNameString]] (resourceNameString is always 1)
+//   dependency type / name = strings[dependencyTypePrimary] / strings[dependencyName]
+
+// resourceStrings is a base into stringIndex[] (It advances by resourceStringCount = 2 per entry)
+// The three leading fields are offsets inside the entry's own list with -1 meaning "None" (resourceDescriptionString is always -1).
+// The string table is uint64 count, uint64 offsets[count] relative to the end of that array then null-terminated strings.
+// stringIndex[] sits right after dependencyIndex[] which sits right after the dependencies.
+
+// The read functions read the file directly from offsets computed off the header so they work no matter where in the template the string table is parsed.
+// WTNC archives carry no metadata entries (metadataEntryCount and every entry's count are 0), so there's none to show.
+//---------------------------------------------------------------------------------
+
+local uint64 g_StringTableOffset <hidden=true> = ReadUInt64(72);
+local uint64 g_StringCount       <hidden=true> = ReadUInt64(g_StringTableOffset);
+local uint64 g_StringBlob        <hidden=true> = g_StringTableOffset + 8 + g_StringCount * 8;
+local uint64 g_StringIndexBase   <hidden=true> = ReadUInt64(96) + (uint64)ReadUInt(44) * 32 + (uint64)ReadUInt(48) * 4;
+local uint64 g_StringIndexCount  <hidden=true> = ReadUInt(52);
+
+string GetTableString(uint64 id) {
+    if (id >= g_StringCount) return "<Bad String ID>";
+    return ReadString(g_StringBlob + ReadUInt64(g_StringTableOffset + 8 + id * 8));
+}
+
+string GetEntryString(uint64 base, int64 slot, ushort count) {
+    if (slot < 0 || slot >= count) return "";
+    if (base + slot >= g_StringIndexCount) return "<Bad String Index>";
+    return GetTableString(ReadUInt64(g_StringIndexBase + (base + slot) * 8));
+}
+
+//---------------------------------------------------------------------------------------------------------------------------------------------------------
+// The enumerations are actually from DOOM: The Dark Ages, However their positions haven't changed so previous games would have the right enum used anyway
+//---------------------------------------------------------------------------------------------------------------------------------------------------------
+typedef enum <uint> {
+    RES_ENTRY_FLAG_NONE          = 0,
+    RES_ENTRY_FLAG_DEFAULTED     = 1,
+    RES_ENTRY_FLAG_HAS_VARIATION = 2
+} RESOURCES_FLAGS;
+
+typedef enum <ubyte> {
+    RES_COMP_MODE_NONE           = 0,
+    RES_COMP_MODE_ZLIB           = 1,
+    RES_COMP_MODE_KRAKEN         = 2,
+    RES_COMP_MODE_LZNA           = 3,
+    RES_COMP_MODE_KRAKEN_CHUNKED = 4,
+    RES_COMP_MODE_LEVIATHAN      = 5,
+    RES_COMP_MODE_BCPACK         = 6,
+    RES_COMP_MODE_ENUM_MAX       = 7
+} RESOURCES_COMPRESSION_MODE;
+
+typedef enum <ushort> {
+    RES_VAR_NONE                               = 0,
+    RES_VAR_RENDERPROG_VULKAN_PC_BASE          = 33,
+    RES_VAR_RENDERPROG_VULKAN_PC_AMD           = 34,
+    RES_VAR_RENDERPROG_SCARLETT_D3D12          = 50,
+    RES_VAR_RENDERPROG_PROSPERO_BASE           = 51,
+    RES_VAR_RENDERPROG_PROSPERO_TRINITY        = 52,
+    RES_VAR_RENDERPROG_VULKAN_PC_BASE_RETAIL   = 300,
+    RES_VAR_RENDERPROG_VULKAN_PC_AMD_RETAIL    = 301,
+    RES_VAR_RENDERPROG_SCARLETT_D3D12_RETAIL   = 313,
+    RES_VAR_RENDERPROG_PROSPERO_BASE_RETAIL    = 314,
+    RES_VAR_RENDERPROG_PROSPERO_TRINITY_RETAIL = 315,
+    RES_VAR_HK_GEN_64                          = 64,
+    RES_VAR_HK_MSVC_64                         = 65,
+    RES_VAR_DECLS_NO_SANITYCHECKS              = 70,
+    RES_VAR_PLATFORM_WIN                       = 200,
+    RES_VAR_PLATFORM_WIN32                     = 201,
+    RES_VAR_PLATFORM_WIN64                     = 202,
+    RES_VAR_PLATFORM_LINUX                     = 210,
+    RES_VAR_PLATFORM_LINUX32                   = 211,
+    RES_VAR_PLATFORM_LINUX64                   = 212,
+    RES_VAR_PLATFORM_SCARLETT                  = 241,
+    RES_VAR_PLATFORM_PROSPERO                  = 242,
+    RES_VAR_PLATFORM_PROSPERO_BASE             = 243,
+    RES_VAR_PLATFORM_PROSPERO_TRINITY          = 244,
+    RES_VAR_PLATFORM_RESERVED_DO_NOT_USE       = 299
+} RESOURCES_VARIATION;
+
+typedef struct { string Value; } RESOURCES_STRING_INDIVIDUAL <read=this.Value>;
+
+typedef struct {
+    uint64 stringCount <name="String Count">;
+    if (stringCount > 0) uint64 stringOffsets[stringCount] <name="String Offset", comment="Relative">;
+    RESOURCES_STRING_INDIVIDUAL Strings[stringCount] <optimize=false>;
+} RESOURCES_STRING;
+
+typedef struct {
+    uint64 dependencyTypePrimary   <name="Dependency Type (Primary)", format=hex>;
+	uint64 dependencyName          <name="Dependency Name">;
+	uint   dependencyTypeSecondary <name="Dependency Type (Secondary)">;
+	uint   dependencySubtype       <name="Dependency Subtype",        format=hex>;
+	uint64 dependencyHash          <name="Dependency Hash",           format=hex>;
+} RESOURCES_DEPENDENCY <read=ReadDependency>;
+
+// dependencyTypePrimary and dependencyName are direct string table IDs
+string ReadDependency(RESOURCES_DEPENDENCY &d) { return Str("%s | %s | Type: %u | Subtype: 0x%X", GetTableString(d.dependencyTypePrimary), GetTableString(d.dependencyName), d.dependencyTypeSecondary, d.dependencySubtype); }
+
+//---------------------------------------------------------------------------------
+
+typedef struct {
+    char   Magic[4];
+    uint   Version;
+    uint64 Hash <format=hex>;
+
+    uint   Flags                     <format=hex>;
+    uint   segmentCount              <name="Segment Count">;
+    uint64 segmentSize               <name="Segment Size">;
+    uint64 metadataHash              <name="Metadata Hash", format=hex>;
+    uint   resourceCount             <name="Resource Count">;
+    uint   dependencyCount           <name="Dependency Count">;
+    uint   dependencyIndexCount      <name="Dependency Index Count">;
+    uint   stringIndexCount          <name="String Index Count">;
+    uint   specialHashCount          <name="Special Hash Count">;
+    uint   metadataEntryCount        <name="Metadata Entry Count">;
+    uint   stringTableSize           <name="String Table Size">;
+    uint   metadataEntrySize         <name="Metadata Entry Size">;
+    uint64 stringTableOffset         <name="String Table Offset">;
+    uint64 metadataEntryOffset       <name="Metadata Entry Offset">;
+    uint64 resourceEntryOffset       <name="Resource Entry Offset">;
+    uint64 resourceDependencyOffset  <name="Resource Dependency Offset">;
+    uint64 resourceSpecialHashOffset <name="Resource Special Hash Offset">;
+    uint64 dataStartingOffset        <name="Data Starting Offset">;
+} RESOURCES_HEADER <read=Str("%s v%u | %u Resources | %u Dependencies", this.Magic, this.Version, this.resourceCount, this.dependencyCount)>;
+
+typedef struct {
+     int64                     resourceTypeString           <name="Resource Type String">;
+     int64                     resourceNameString           <name="Resource Name String">;
+     int64                     resourceDescriptionString    <name="Resource Description(?) String">;
+    uint64                     resourceDependencyIndices    <name="Resource Dependency Indices">;
+    uint64                     resourceStrings              <name="Resource Strings">;
+    uint64                     resourceSpecialHashes        <name="Resource Special Hashes">;
+    uint64                     resourceMetadataEntries      <name="Resource Metadata Entries">;
+    uint64                     resourceDataOffset           <name="Resource Data Offset">;
+    uint64                     resourceDataSizeCompressed   <name="Resource Data Size (Compressed)">;
+    uint64                     resourceDataSizeUncompressed <name="Resource Data Size (Uncompressed)">;
+    uint64                     resourceDataChecksum         <name="Resource Data Checksum", format=hex>;
+    uint64                     resourceGenerationTimestamp  <name="Resource Generation Timestamp">;
+    uint64                     resourceDefaultHash          <name="Resource Default Hash", format=hex>;
+    uint                       resourceVersion              <name="Resource Version">;
+    RESOURCES_FLAGS            resourceFlags                <name="Resource Flags">;
+    RESOURCES_COMPRESSION_MODE resourceCompressionMode      <name="Resource Compression Mode">;
+    FSkip(1); // Reserved
+    RESOURCES_VARIATION        resourceVariation            <name="Resource Variation">;
+    FSkip(4); // Reserved
+    FSkip(8); // Reserved for Resource Variations
+    ushort                     resourceStringCount          <name="Resource String Count">;
+    ushort                     resourceSourceCount          <name="Resource Source Count">;
+    ushort                     resourceDependencyCount      <name="Resource Dependency Count">;
+    ushort                     resourceSpecialHashCount     <name="Resource Special Hash Count">;
+    ushort                     resourceMetadataEntryCount   <name="Resource Metadata Entry Count">;
+    FSkip(6); // Reserved
+
+    local uint64 actualResourceSize   <hidden=true> = (resourceCompressionMode != RES_COMP_MODE_NONE && resourceDataSizeCompressed < resourceDataSizeUncompressed) ? resourceDataSizeCompressed : resourceDataSizeUncompressed;
+    if (actualResourceSize > 0 && resourceDataOffset > 0) {
+        local uint64 currentPosition <hidden=true> = FTell();
+        if (resourceDataOffset + actualResourceSize <= FileSize()) {
+            FSeek(resourceDataOffset);
+            byte fileData[actualResourceSize] <name="File Data">;
+        } else { local string warning <name="Bounds Warning"> = "Error: Resource data exceeds file size!"; }
+        FSeek(currentPosition);
+    }
+} RESOURCES_ENTRY <read=ReadResourceEntry>;
+
+string CompressionName(ubyte mode) {
+    switch (mode) {
+        case RES_COMP_MODE_NONE:           return "Stored";
+        case RES_COMP_MODE_ZLIB:           return "ZLib";
+        case RES_COMP_MODE_KRAKEN:         return "Kraken";
+        case RES_COMP_MODE_LZNA:           return "LZNA";
+        case RES_COMP_MODE_KRAKEN_CHUNKED: return "Kraken (12-byte prefix)";
+        case RES_COMP_MODE_LEVIATHAN:      return "Leviathan";
+        case RES_COMP_MODE_BCPACK:         return "BCPack";
+        default:                           return "Unknown";
+    }
+}
+
+string ReadResourceEntry(RESOURCES_ENTRY &e) {
+    return Str("%s | %s | Offset: %Lu | Size: %Lu bytes (%Lu on disk, %s) | Version: %u",
+               GetEntryString(e.resourceStrings, e.resourceTypeString, e.resourceStringCount),
+               GetEntryString(e.resourceStrings, e.resourceNameString, e.resourceStringCount),
+               e.resourceDataOffset, e.resourceDataSizeUncompressed, e.resourceDataSizeCompressed,
+               CompressionName(e.resourceCompressionMode), e.resourceVersion);
+}
+
+//---------------------------------------------------------------------------------
+
+struct {
+    RESOURCES_HEADER Header;
+
+    if (Header.resourceEntryOffset > 0)      FSeek(Header.resourceEntryOffset);
+    if (Header.resourceCount > 0)            RESOURCES_ENTRY Entries[Header.resourceCount] <optimize=false>;
+
+    if (Header.stringTableOffset > 0)        FSeek(Header.stringTableOffset);
+                                             RESOURCES_STRING stringTable <name="String Table">;
+
+    if (Header.resourceDependencyOffset > 0) FSeek(Header.resourceDependencyOffset);
+                                             RESOURCES_DEPENDENCY resourceDependencies[Header.dependencyCount] <name="Resource Dependencies">;
+
+    uint   dependencyIndex[Header.dependencyIndexCount] <name="Dependency Index">;
+    uint64 stringIndex[Header.stringIndexCount]         <name="String Index">;
+} RESOURCES <name="id Software id Tech 6 .resources Archive">;
+
+//---------------------------------------------------------------------------------

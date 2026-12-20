@@ -1,0 +1,158 @@
+//---------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: XBMESH.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering animations from Spider-Man: The Game
+//  Category: Models
+// File Mask: *.anmx
+//  ID Bytes: 41 4E 4D 58
+//   History: 
+//---------------------------------------------------------------------
+
+// A track is one animated node, Node names use the same 6-bit packed encoding as the XBS archive format's table of contents
+// And they match the "animid" of the matching .ent node. (So "l_clavicle" here is the node whose .ent animid is "L_CLAVICLE")
+
+// Hierarchy is a first-child / next-sibling linked tree, Both stored as track indices with 0 meaning "none" (Track 0 is the root so it's a safe terminator).
+// Walking it yields one clean tree with every track reachable exactly once and it reproduces the .ent node hierarchy.
+// Note that the tracks aren't in mesh bone order so match them to the skeleton by node name against the .ent files' "animid" values.
+
+// Channels are independent and optional. Rotation-only is by far the most common; root and helper nodes carry all three.
+// Every key stores its TIME FIRST; Times start at 0.0 and increase strictly and the last key's time equals the header duration
+// Verified across all 156 .anml files in ORIGIN_B/SPIDERMA (13409 key arrays, no exceptions).
+
+// Rotations are quaternions quantised to signed shorts so divide by 32767. Measured norms land within 1e-4 of 1.0, Component order looks like (W,X,Y,Z)
+// Read that way; The first frame of an idle matches the .ent rest rotations on the left-arm chain whereas (X,Y,Z,W) would make a relaxed forearm a 180 degree flip.
+// Right-side bones differ by a mirror rotation which is a rig convention rather than a layout question.
+
+LittleEndian();
+#include "../Common.bt"
+
+const uint ANMX_MAGIC <hidden=true> = 0x584D4E41;
+
+// 6-bit name character set:
+//     '0'   = 10
+//     '_'   = 12
+//     'a-z' = 16 -> 41
+//     '.'   = 60
+//     '?'   = Never seen.
+local string NAME_CHARSET <hidden=true> = "?123456789" + "0?_???" + "abcdefghijklmnopqrstuvwxyz" + "??????????????????" + ".???";
+
+typedef enum <uint> {
+    ANMX_V100 = 0x100,
+    ANMX_V101 = 0x101  // Only the 0x18 field differs
+} ANMX_VERSION;
+
+typedef struct {
+    char         Magic[4];
+    ANMX_VERSION Version;
+    uint         unknown_08 <comment="Always 1", format=hex>;
+    float        unknown_0C <comment="Not proportional to the duration; Purpose unknown">;
+    float        Duration   <comment="Seconds. Equals the last key time of every channel">;
+    uint         trackCount <name="Track Count">;
+    if (Version == 0x100) uint64 Hash; else VEC4US Unknown;
+} ANMX_HEADER;
+
+// Each word: 10 x 6-bit characters from bit 58 downwards, Low 4 bits = character count.
+typedef struct { uint64 Word[4] <format=hex>; } XBS_NAME <read=ReadXBSName>;
+
+string ReadXBSName(XBS_NAME &n) {
+    local string Str = "";
+    local int    i, k, Count, Code;
+    local uint64 actualWord;
+    for (i = 0; i < 4; i++) {
+        actualWord = n.Word[i];
+        if (actualWord == 0) break;
+        Count = (int)(actualWord & 0xF);
+        if (Count > 10) return "<Invalid Name>";
+        for (k = 0; k < Count; k++) {
+            Code = (int)((actualWord >> (58 - 6 * k)) & 0x3F);
+            Str += SubStr(NAME_CHARSET, Code, 1);
+        }
+        if (Count < 10) break;
+    }
+    return Str;
+}
+
+typedef struct {
+    float Time;
+    VEC3F Transformations;
+} ANMX_POSITION_KEY <read=Str("%.3fs | %.4f, %.4f, %.4f", this.Time, this.Transformations.X, this.Transformations.Y, this.Transformations.Z)>;
+
+typedef struct {
+    float  Time;
+    VEC4SS Transformations <comment="Divide by 32767">;
+} ANMX_ROTATION_KEY <read=Str("%.3fs | %.4f, %.4f, %.4f, %.4f", this.Time,
+                              this.Transformations.W / 32767.0, this.Transformations.X / 32767.0, this.Transformations.Y / 32767.0, this.Transformations.Z / 32767.0)>;
+
+typedef struct {
+    float Time;
+    float Scale <comment="Uniform">;
+} ANMX_SCALE_KEY <read=Str("%.3fs | %.4f", this.Time, this.Scale)>;
+
+typedef struct (int Channel) {
+    uint keyCount <name="Key Count">;
+    FSkip(4); // Reserved
+    if (keyCount > 0) {
+        switch (Channel) {
+            case  0: ANMX_POSITION_KEY Keys[keyCount] <optimize=true>; break;
+            case  1: ANMX_ROTATION_KEY Keys[keyCount] <optimize=true>; break;
+            default: ANMX_SCALE_KEY    Keys[keyCount] <optimize=true>; break;
+        }
+    }
+} ANMX_KEYS <read=Str("%u Keys", keyCount)>;
+
+typedef struct {
+    float Duration       <comment="Same as the header duration">;
+    uint  Flags          <comment="1 on the root track, 0 elsewhere", format=hex>;
+    uint  positionOffset <name="Position Offset",                     format=hex>;
+    uint  rotationOffset <name="Rotation Offset",                     format=hex>;
+    uint  scaleOffset    <name="Scale Offset",                        format=hex>;
+
+    if (positionOffset) {
+        FSeek(positionOffset); ANMX_KEYS Position(0) <name="Position Channel">;
+    }
+    if (rotationOffset) {
+        FSeek(rotationOffset); ANMX_KEYS Rotation(1) <name="Rotation Channel">;
+    }
+    if (scaleOffset) {
+        FSeek(scaleOffset);    ANMX_KEYS Scale(2)    <name="Scale Channel">;
+    }
+} ANMX_TRACK_DATA;
+
+typedef struct {
+    XBS_NAME nodeName    <name="Node Name", comment="Matches the .ent node's anim ID">;
+    uint     firstChild  <comment="Track index of the first child; 0 = leaf">;
+    uint     nextSibling <comment="Track index of the next sibling; 0 = last child">;
+    uint     dataOffset  <format=hex>;
+    uint     Unknown     <comment="0 in all but 4 tracks across the sample set">;
+    FSkip(16); // Reserved
+
+    local int64 currentPosition <hidden=true> = FTell();
+    FSeek(dataOffset);
+    ANMX_TRACK_DATA Data;
+    FSeek(currentPosition);
+} ANMX_TRACK <read=ReadTrack>;
+
+string ReadTrack(ANMX_TRACK &t) {
+    local string Channels = "";
+    if (t.Data.positionOffset) Channels += "Position";
+    if (t.Data.rotationOffset) Channels += "Rotation";
+    if (t.Data.scaleOffset)    Channels += "Scale";
+    return Str("(%s) Child | %u Sibling | %u [%s]", ReadXBSName(t.nodeName), t.firstChild, t.nextSibling, Channels);
+}
+
+//------------------------------------------------------------------------------
+
+if (FileSize() < 0x20 || ReadUInt(0) != ANMX_MAGIC) {
+    Warning("Not an ANMX animation.");
+    return -1;
+}
+
+struct {
+    ANMX_HEADER Header;
+    ANMX_TRACK  Tracks[Header.trackCount] <name="Tracks", optimize=false>;
+} ANMX <name="Spider-Man: The Game .ANML Animation">;
+
+//------------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 # This script converts the game's audio format (*.sr) to WWise audio format (*.wem)
 # Then you can use the output result in any program / plugin / utility to convert it
 # To OGG Vorbis or any other format it can decode to like vgmstream or ww2ogg etc.
+# Author: Dodylectable
 # ==================================================================================
 
 import os, struct, sys

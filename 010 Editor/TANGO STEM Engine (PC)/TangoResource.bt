@@ -22,10 +22,10 @@ typedef struct {
 
 typedef struct {
     LittleEndian();
-    String NGPath      <name="NG Path",     comment="Variant Path (_ng | _ws) Suffixes">;
-    String basePath    <name="Base Path",   comment="Shipped resource path">;
+    PString32 NGPath      <name="NG Path",     comment="Variant Path (_ng | _ws) Suffixes">;
+    PString32 basePath    <name="Base Path",   comment="Shipped resource path">;
     uint   resourceID  <name="Resource ID", comment="Runtime Hash">;
-} TANGORES_ALIAS_ENTRY <name="Alias Table", read=Str("ID: 0x%08X | %s -> %s", this.resourceID, this.NGPath.ActualString, this.basePath.ActualString), optimize=false>;
+} TANGORES_ALIAS_ENTRY <name="Alias Table", read=Str("ID: 0x%08X | %s -> %s", this.resourceID, this.NGPath.actualString, this.basePath.actualString), optimize=false>;
 
 typedef struct {
     BigEndian();

@@ -1,0 +1,44 @@
+//------------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: BIN.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering God of War: Ghost of Sparta / Chains of Olympus' archives
+//  Category: Archives
+// File Mask: *.bin
+//  ID Bytes: 50 61 63 6B
+//   History: 
+//------------------------------------------------------------------------------------------
+
+typedef struct {
+    char   Magic[4];
+    ushort versionMajor <name="Version (Major)">;
+    ushort versionMinor <name="Version (Minor)">;
+    uint   headerHash   <comment="Probably, Some files have this stored as 0xFFFFFF though", format=hex>;
+    uint   fileCount    <name="File Count">;
+    ubyte  Unknown[48];
+} BIN_HEADER <read=Str("%s v%u.%u | 0x%X | %u Files",
+                       this.Magic, this.versionMajor, this.versionMinor, this.headerHash, this.fileCount)>;
+
+typedef struct {
+    uint fileHash   <name="File Hash",   comment="Probably", format=hex>;
+    uint fileOffset <name="File Offset", comment="Absolute">;
+    uint fileSize   <name="File Size",   comment="Uncompressed">;
+    uint fileType   <name="File Type">;
+
+    local uint64 currentPosition <hidden=true> = FTell();
+    FSeek(fileOffset);
+    if (fileSize > 0) ubyte fileData[fileSize] <name="File Data">;
+    FSeek(currentPosition);
+} BIN_ENTRY <read=Str("0x%X | %u bytes | Offset: %u | Type: %u",
+                      this.fileHash, this.fileSize, this.fileOffset, this.fileType)>;
+
+//------------------------------------------------------------------------------------------
+
+struct {
+    BIN_HEADER Header;
+    BIN_ENTRY Entries[Header.fileCount] <optimize=false>;
+} BIN <name="God of War: Ghost of Sparta / Chains of Olympus .BIN Container">;
+
+//------------------------------------------------------------------------------------------

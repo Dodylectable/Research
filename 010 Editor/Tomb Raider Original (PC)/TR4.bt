@@ -1,0 +1,436 @@
+//---------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: TR4.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering the original Tomb Raider IV-V levels
+//  Category: Levels
+// File Mask: *.tr4 | *.trc
+//  ID Bytes: 54 52 34 00
+//   History:
+//---------------------------------------------------------------------
+
+// Container per the community TRosetta Stone. Every section TR4 shares with the remaster's TRX4 levels
+//           (rooms -> AI objects) is the one TRX.bt walks to the last byte of all 54 shipped TRX4/TRX5 levels
+//           (io_scene_xrm tr_trx.py, Tomb Raider/tests/test_trx.py). The demo / sound tail and the TR5 rooms are
+//           TRosetta's and haven't been checked against files (the remasters only ship TRX levels).
+
+// The remasters ship these levels as "TRX4" / "TRX5" (TRX.bt): the same data minus the zlib and the 16-bit pages.
+
+// TR4: Every chunk below is zlib compressed (with its 78 DA header), the samples aren't.
+// TR5: Only the three texture chunks are; The level data is stored as-is. (Both sizes equal)
+// Chunks whose two sizes differ are left as compressed bytes. To parse everything, inflate them first:
+//   import sys, zlib, struct
+//   d = open(sys.argv[1], 'rb').read(); out = bytearray(d[:10]); p = 10
+//   for i in range(3 if sys.argv[1].lower().endswith('.trc') else 4):
+//       u, c = struct.unpack_from('<II', d, p); data = d[p + 8:p + 8 + c]; p += 8 + c
+//       out += struct.pack('<II', u, u) + (zlib.decompress(data) if c != u else data)
+//   open(sys.argv[1] + '_uncompressed', 'wb').write(out + d[p:])
+// (Run it as a .py with the level as its argument; The output keeps the layout with every chunk inflated in place)
+
+// SPACE: X right, Y DOWN, Z forward; 1024 units per floor square, Room geometry relative to the room's X / Z (Y absolute).
+
+LittleEndian();
+#include "../Common.bt"
+
+local int GAME <hidden=true> = (Stricmp(FileNameGetExtension(GetFileName()), ".trc") == 0) ? 5 : 4;
+
+//---------------------------------------------------------------------
+
+//---------------------------------------------------------------------
+// SHARED
+//---------------------------------------------------------------------
+
+typedef struct {
+    ushort floorDataIndex <name="Floor Data Index">;
+    ushort boxIndex       <name="Box Index">;
+    ubyte  roomBelow      <name="Room Below">;
+    byte   Floor;
+    ubyte  roomAbove      <name="Room Above">;
+    byte   Ceiling;
+} TR_SECTOR;
+
+typedef struct {
+    ushort adjoiningRoom <name="Adjoining Room">;
+    VEC3SS Normal;
+    VEC3SS Positions[4];
+} TR_PORTAL;
+
+typedef struct {
+    VEC3SI Positions;
+    ushort Rotation;
+    ushort Shade;
+    ushort Unused;
+    ushort staticID <name="Static ID">;
+} TR_ROOM_STATIC;
+
+//---------------------------------------------------------------------
+// TR4 ROOM (Identical in TRX4)
+//---------------------------------------------------------------------
+
+typedef struct {
+    int X, Z, YBottom, YTop;
+    uint dataWords <name="Data Size (Words)">;
+    local int64 dataEnd <hidden=true> = FTell() + 2 * dataWords;
+
+    //---------------
+
+    ushort vertexCount <name="Vertex Count">;
+    struct {
+        VEC3SS Position;
+        ushort Lighting;
+        ushort Attributes <format=hex>;
+        ushort Color      <comment="RGB555">;
+    } Vertices[vertexCount];
+
+    //---------------
+
+    ushort quadCount <name="Quad Count">;
+    struct {
+        VEC4US Quad;
+        ushort Texture <comment="& 0x7FFF; Bit 15 = double-sided">;
+    } Quads[quadCount];
+
+    //---------------
+
+    ushort triangleCount <name="Triangle Count">;
+    struct {
+        VEC3US Face;
+        ushort Texture;
+    } Triangles[triangleCount];
+
+    //---------------
+
+    ushort spriteCount <name="Sprite Count">;
+    struct {
+        short Vertex;
+        short Texture;
+    } Sprites[spriteCount];
+
+    FSeek(dataEnd);
+
+    //---------------
+
+    ushort portalCount <name="Portal Count">;
+    TR_PORTAL Portals[portalCount];
+
+    ushort ZSectors <name="Z Sector Count">;
+    ushort XSectors <name="X Sector Count">;
+    TR_SECTOR Sectors[ZSectors * XSectors];
+
+    //---------------
+
+    uint   Ambient <format=hex>;
+    ushort lightCount <name="Light Count">;
+    struct {
+        VEC3SI Position;
+        VEC3UB Color;
+        ubyte  Type;
+        ubyte  Unknown <format=hex>;
+        ubyte  Intensity;
+        float  In, Out, Length, Cutoff, DX, DY, DZ;
+    } Lights[lightCount] <comment="46 bytes">;
+
+    ushort staticCount <name="Static Count">;
+    TR_ROOM_STATIC Statics[staticCount];
+
+    //---------------
+
+    short  alternateRoom <name="Alternate Room">;
+    ushort Flags <format=hex>;
+    ubyte  waterScheme <name="Water Scheme">, Reverb, alternateGroup <name="Alternate Group">;
+} TR4_ROOM <read=Str("(%d, %d) %u verts", X, Z, vertexCount)>;
+
+//------------------------------------------------------------------------------------------------------
+// TR5 ROOM ("XELA" block; TRX5 keeps only the lights, fog bulbs, sectors, portals, statics and layers)
+//------------------------------------------------------------------------------------------------------
+
+typedef struct {
+    float X, Y, Z, R, G, B, Shadow, Inner, Outer, InnerAngle, OuterAngle, Cutoff, NX, NY, NZ, IX, IY, IZ, INX, INY, INZ;
+    ubyte Type;
+    ubyte Pad[3];
+} TR5_LIGHT <comment="PCLIGHT_INFO, 88 bytes">;
+
+typedef struct {
+    uint   layerVertexCount   <name="Layer Vertex Count">;
+    ushort Unknown1           <format=hex>;
+    ushort layerQuadCount     <name="Layer Quad Count">;
+    ushort layerTriangleCount <name="Layer Triangle Count">;
+    ushort Unknown2           <format=hex>;
+    ushort Filler[2];
+    VEC3F  boundingBox[2]     <name="Layer Bounding Box">;
+    uint   Filler2;
+    uint   Unknown3[3]        <format=hex>;
+} TR5_LAYER <comment="56 bytes; = a TRX5 roomlet's counts and bbox", read=Str("%u Vertices", this.layerVertexCount)>;
+
+typedef struct {
+    char   Magic[4] <comment="XELA">;
+    uint   roomDataSize <name="Room Data Size", comment="Bytes after this field">;
+    local int64 roomEnd <hidden=true> = FTell() + roomDataSize;
+    uint   Separator <format=hex>;
+    uint   endSectorOffset   <name="End of Sector Data Offset">;
+    uint   startSectorOffset <name="Start of Sector Data Offset">;
+    uint   Separator2 <format=hex>;
+    uint   endPortalOffset   <name="End of Portal Data Offset">;
+    int    X, SeparatorY, Z, YBottom, YTop;
+    ushort ZSectors <name="Z Sector Count">, XSectors <name="X Sector Count">;
+    uint   roomColor <name="Room Color", format=hex, comment="ARGB">;
+    ushort lightCount <name="Light Count">;
+    ushort staticCount <name="Static Count">;
+    ubyte  Reverb, alternateGroup <name="Alternate Group">;
+    ushort waterScheme <name="Water Scheme">;
+    uint   Filler[2] <format=hex, comment="0x7FFF">;
+    uint   Separator3[2] <format=hex>;
+    uint   Filler2 <format=hex, comment="0xFFFFFFFF">;
+    short  alternateRoom <name="Alternate Room">;
+    ushort Flags <format=hex>;
+    uint   Unknown1, Unknown2, Unknown3;
+    uint   Separator4 <format=hex>;
+    ushort Unknown4, Unknown5;
+    VEC3F  roomPosition <name="Room Position">;
+    uint   Separator5[6] <format=hex>;
+    uint   triangleCount <name="Triangle Count">;
+    uint   quadCount <name="Quad Count">;
+    uint   Separator6 <format=hex>;
+    uint   lightDataSize <name="Light Data Size">;
+    uint   lightCount2 <name="Light Count (Again)">;
+    uint   Unknown6;
+    int    roomYTop <name="Room Y Top">, roomYBottom <name="Room Y Bottom">;
+    uint   layerCount <name="Layer Count">;
+    uint   layerOffset <name="Layer Offset">, verticesOffset <name="Vertices Offset">, polyOffset <name="Polygon Offset">, polyOffset2 <name="Polygon Offset (Again)">;
+    uint   vertexCount <name="Vertex Count">;
+    uint   Separator7[4] <format=hex>;
+
+    //---------------
+
+    TR5_LIGHT      Lights[lightCount];
+    TR_SECTOR      Sectors[ZSectors * XSectors];
+    ushort         portalCount <name="Portal Count">;
+    TR_PORTAL      Portals[portalCount];
+    ushort         Separator8 <format=hex>;
+    TR_ROOM_STATIC Statics[staticCount];
+    TR5_LAYER      Layers[layerCount];
+
+    //---------------
+
+    // Per layer: Quads {ushort Vertices[4], Texture, Flags} then triangles {ushort Vertices[3], Texture, Flags}
+    // Indices local to the layer then every vertex: {float position[3] (room-relative), float normal[3], uint ARGB}.
+    ubyte Faces[quadCount * 12 + triangleCount * 10];
+    struct {
+        VEC3F Position <comment="Room-relative">;
+        VEC3F Normal;
+        uint  Color <format=hex>;
+    } Vertices[vertexCount];
+
+    FSeek(roomEnd);
+} TR5_ROOM <read=Str("(%d, %d) %u Layers", X, Z, layerCount)>;
+
+//---------------------------------------------------------------------
+// LEVEL DATA (The LevelData chunk's contents)
+//---------------------------------------------------------------------
+
+typedef struct (int64 Size) {
+    local int64 levelEnd <hidden=true> = FTell() + Size;
+
+    uint Unused;
+    if (GAME == 5) {
+        uint roomCount <name="Room Count">;
+        TR5_ROOM Rooms[roomCount] <optimize=false>;
+    } else {
+        ushort roomCount <name="Room Count">;
+        TR4_ROOM Rooms[roomCount] <optimize=false>;
+    }
+
+    uint   floorDataCount <name="Floor Data Count">;
+    ushort FloorData[floorDataCount];
+
+    //---------------
+
+    uint   meshDataWords <name="Mesh Data (Words)">;
+    ushort meshData[meshDataWords] <comment="TR4/5 meshes: no colored faces, every face carries an extra ushort (Effects)">;
+    uint   meshPointerCount <name="Mesh Pointer Count">;
+    uint   meshPointers[meshPointerCount];
+
+    //---------------
+
+    uint animationCount <name="Animation Count">;
+    struct {
+        uint   FrameOffset;
+        ubyte  FrameRate, FrameSize;
+        ushort State;
+        int    Speed, Accel, LateralSpeed, LateralAccel;
+        ushort FrameStart, FrameEnd, NextAnim, NextFrame, StateChangeCount, StateChangeOffset, AnimCommandCount, AnimCommand;
+    } Animations[animationCount] <comment="40 bytes">;
+
+    uint stateChangeCount <name="State Change Count">;
+    struct { ushort State, DispatchCount, DispatchOffset; } stateChanges[stateChangeCount];
+
+    uint dispatchCount <name="Dispatch Count">;
+    struct { short Low, High, NextAnim, NextFrame; } Dispatches[dispatchCount];
+
+    uint  animCommandCount <name="Anim Command Count">;
+    short animCommands[animCommandCount];
+
+    uint meshTreeCount <name="Mesh Tree Count">;
+    int  meshTrees[meshTreeCount] <comment="Int32s: (Flags: 1 = pop 2 = push, dx, dy, dz) per node">;
+
+    uint   frameCount <name="Frame Words">;
+    ushort frames[frameCount];
+
+    //---------------
+
+    uint moveableCount <name="Moveable Count">;
+    struct {
+        uint   ID;
+        ushort MeshCount, FirstMesh;
+        uint   MeshTree, FrameOffset;
+        ushort Animation;
+    } Moveables[moveableCount];
+
+    uint staticMeshCount <name="Static Mesh Count">;
+    struct {
+        uint   ID;
+        ushort Mesh;
+        short  Visibility[6], Collision[6];
+        ushort Flags <format=hex>;
+    } staticMeshes[staticMeshCount];
+
+    //---------------
+
+    char spriteTag[GAME == 5 ? 4 : 3] <comment="SPR (TR5: SPR\\0)">;
+    uint spriteTextureCount <name="Sprite Texture Count">;
+    struct {
+        ushort Tile, Unknown;
+        short  Width, Height, Left, Top, Right, Bottom;
+    } spriteTextures[spriteTextureCount];
+    uint spriteSequenceCount <name="Sprite Sequence Count">;
+    struct {
+        int   ID;
+        short NegativeLength, Offset;
+    } spriteSequences[spriteSequenceCount];
+
+    //---------------
+
+    uint cameraCount <name="Camera Count">;
+    struct {
+        VEC3SI Position;
+        short  Room;
+        ushort Flags <format=hex>;
+    } Cameras[cameraCount];
+    uint  flybyCameraCount <name="Flyby Camera Count">;
+    ubyte flybyCameras[flybyCameraCount * 40] <comment="40 bytes each">;
+
+    uint soundSourceCount <name="Sound Source Count">;
+    struct {
+        VEC3SI Position;
+        ushort SoundID, Flags <format=hex>;
+    } soundSources[soundSourceCount];
+
+    //---------------
+
+    uint boxCount <name="Box Count">;
+    struct {
+        ubyte  ZMin, ZMax, XMin, XMax;
+        short  TrueFloor;
+        ushort OverlapIndex;
+    } boxes[boxCount];
+    uint   overlapCount <name="Overlap Count">;
+    ushort overlaps[overlapCount];
+    short  Zones[boxCount * 10] <comment="2 flip states x 5 arrays">;
+
+    //---------------
+
+    uint   animatedTextureWords <name="Animated Texture Words">;
+    ushort animatedTextures[animatedTextureWords];
+    ubyte  animatedTextureUVRanges <name="Animated Texture UV Ranges">;
+
+    char textureTag[GAME == 5 ? 4 : 3] <comment="TEX (TR5: TEX\\0)">;
+    uint objectTextureCount <name="Object Texture Count">;
+    struct {
+        ushort Attribute, Tile <comment="& 0x7FFF = page">, Flags <format=hex>;
+        ubyte  Corners[16] <comment="per corner: x fraction, x pixel, y fraction, y pixel">;
+        uint   OriginalU, OriginalV, Width, Height;
+        if (GAME == 5) ushort Padding;
+    } objectTextures[objectTextureCount] <comment="38 bytes (TR5: 40)">;
+
+    //---------------
+
+    uint itemCount <name="Item Count">;
+    struct {
+        short  Type, Room;
+        VEC3SI Position;
+        short  Angle, Shade, OCB;
+        ushort Flags <format=hex>;
+    } Items[itemCount];
+
+    uint AICount <name="AI Object Count">;
+    struct {
+        short  Type, Room;
+        VEC3SI Position;
+        short  OCB, Flags <format=hex>;
+        int    Angle;
+    } AIObjects[AICount];
+
+    //---------------
+
+    ushort demoDataCount <name="Demo Data Size">;
+    ubyte  demoData[demoDataCount];
+    short  soundMap[GAME == 5 ? 450 : 370] <name="Sound Map", comment="Sound ID -> Sound Details index (-1 = none)">;
+    uint   soundDetailCount <name="Sound Detail Count">;
+    struct {
+        short  Sample <comment="Index into Sample Indices">;
+        ubyte  Volume, Range, Chance, Pitch;
+        ushort Flags <format=hex, comment="Bits 2-7: sample count; low bits: loop mode">;
+    } soundDetails[soundDetailCount];
+    uint sampleIndexCount <name="Sample Index Count">;
+    uint sampleIndices[sampleIndexCount] <comment="Index into the file's Samples">;
+
+    if (FTell() < levelEnd) ubyte Trailing[levelEnd - FTell()] <comment="TR5: 6 x 0xCD">;
+} TR4_LEVEL_DATA;
+
+//---------------------------------------------------------------------
+// CONTAINER
+//---------------------------------------------------------------------
+
+typedef struct {
+    uint uncompressedSize <name="Uncompressed Size">;
+    uint compressedSize   <name="Compressed Size">;
+    if (compressedSize != uncompressedSize) ubyte Compressed[compressedSize]  <comment="zlib">;
+    else                                    ubyte pageData[uncompressedSize] <name="Pages", comment="256x256 pages back to back">;
+} TR4_TEXTURE_CHUNK <read=Str("%u -> %u bytes", this.compressedSize, this.uncompressedSize)>;
+
+struct {
+    char   Magic[4] <comment="TR4\\0 (both games)">;
+    ushort roomPages   <name="Room Texture Pages">;
+    ushort objectPages <name="Object Texture Pages">;
+    ushort bumpPages   <name="Bump Texture Pages">;
+
+    TR4_TEXTURE_CHUNK Pages32   <name="32-bit Pages (BGRA)",     comment="Room + object + bump pages">;
+    TR4_TEXTURE_CHUNK Pages16   <name="16-bit Pages (ARGB1555)", comment="Same pages for 16-bit display modes">;
+    TR4_TEXTURE_CHUNK pagesMisc <name="Misc Pages (32-bit)",     comment="TR4: 2 (font, sky) | TR5: 3">;
+
+    if (GAME == 5) {
+        ushort LaraType   <name="Lara Type">;
+        ushort weatherType <name="Weather Type">;
+        ubyte  Padding[28];
+    }
+
+    //---------------
+
+    uint levelUncompressedSize <name="Level Data Uncompressed Size">;
+    uint levelCompressedSize   <name="Level Data Compressed Size">;
+    if (levelCompressedSize != levelUncompressedSize) ubyte levelDataCompressed[levelCompressedSize] <name="Level Data (zlib)">;
+    else TR4_LEVEL_DATA levelData(levelUncompressedSize) <name="Level Data">;
+
+    //---------------
+
+    uint sampleCount <name="Sample Count">;
+    struct {
+        uint  uncompressedSize <name="Uncompressed Size">;
+        uint  compressedSize   <name="Stored Size">;
+        ubyte Wave[compressedSize] <comment="RIFF WAV (MS-ADPCM), stored as-is">;
+    } Samples[sampleCount] <optimize=false>;
+} TR4 <name="Tomb Raider IV-V .TR4 | .TRC Level">;
+
+//---------------------------------------------------------------------

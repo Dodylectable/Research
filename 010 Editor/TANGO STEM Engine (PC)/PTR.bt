@@ -1,0 +1,147 @@
+//------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: PTR.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Tango Gameworks' The Evil Within 2 PTR/PKR archives
+//  Category: Archives
+// File Mask: *.ptr | *.pkr
+//  ID Bytes: ?? ?? ?? FA, 83 11 BA FC
+//  History:
+//------------------------------------------------------------------------------------
+
+// PTR is the index for the PKR of the same name.
+// A 16 byte long header followed by a single raw Deflate stream (windowBits -15, No ZLib or GZip wrapper) that runs to EoF with no trailing data.
+
+// PKR is a 16 bytes long header followed by every blob back to back with no alignment padding and no slack.
+// It carries no table of it's own since the metadata is stored in the companion PTR
+
+//  This template runs in three modes chosen automatically:
+//    Container Mode: The input still has the 16 byte header, Parse the header and the Deflate payload is left as-is.
+//    Index Mode    : The input is an already inflated index, Every table is parsed and cross referenced.
+//    Package Mode  : The input is a PKR, The header is parsed and the blob region is left opaque, since the layout lives in the .ptr file.
+
+//  To decompress the PTR just strip the first 16 bytes and use raw Inflate:
+//  python -c "import sys,zlib; d=open(sys.argv[1],'rb').read(); open(sys.argv[1]+'_uncompressed','wb').write(zlib.decompressobj(-15).decompress(d[16:]))" file.ptr
+
+LittleEndian();
+
+//------------------
+// Container Header
+//------------------
+
+typedef struct {
+    uint Signature   <name="Signature",    comment="Varies per archive but only the high byte (0xFA) is constant across files", format=hex>;
+    uint Version     <name="Version",      comment="Should be 1">;
+    uint indexHash   <name="Index Hash",   comment="Content Derived, Exactly 0 when the index describes no resources",       format=hex>;
+    uint archiveHash <name="Archive Hash", comment="Identity Derived, Non-zero even for a completely empty index",           format=hex>;
+} PTR_HEADER <name="Pointer File Header", read=Str("Signature: 0x%08X | Version: %u", this.Signature, this.Version)>;
+
+//----------------
+// Package Header
+//----------------
+
+typedef struct {
+    uint Signature <name="Signature", comment="0xFCBA1183", format=hex>;
+    FSkip(12); // Reserved
+} PKR_HEADER <name="Package File Header", read=Str("Signature: 0x%08X", this.Signature)>;
+
+//------------------------------------------------------------------------------------
+
+//--------------------------
+// Index Tables
+// Parsed When Uncompressed
+//--------------------------
+
+typedef struct {
+    uint fileCount      <name="File Count",       comment="Entries in the file table; One physical blob in the companion .pkr">;
+    uint resourceCount  <name="Resource Count",   comment="Entries in the resource table; One logical asset each">;
+    uint groupCount     <name="Group Count",      comment="Entries in the load group table">;
+    uint fileOrderCount <name="File Order Count", comment="Length of the file order table; Equals fileCount">;
+    uint referenceCount <name="Reference Count",  comment="Length of the group reference table">;
+} PTR_INDEX_HEADER <name="Index Header", read=Str("%u Files | %u Resources | %u Groups", this.fileCount, this.resourceCount, this.groupCount)>;
+
+typedef struct {
+    uint Indices[TANGO_PTR_INDEX.indexHeader.fileOrderCount] <name="Indices", comment="Identity permutation 0 -> N-1 in every file, No idea what this is">;
+} PTR_FILE_ORDER_TABLE <name="File Order Table", comment="Possible sort order or file ID to slot remap">;
+
+typedef struct {
+    uint resourceIndices[TANGO_PTR_INDEX.indexHeader.referenceCount] <name="Resource Indices", comment="Indices into the resource table, Sliced into runs by the group table">;
+} PTR_REFERENCE_TABLE <name="Group Reference Table", comment="Flat pool of resource indices shared by every load group">;
+
+typedef struct {
+    uint namesBlockSize <name="Names Block Size", comment="Total byte size of the string block (Terminators included)">;
+    uint namesCount     <name="Names Count",      comment="Number of null-terminated name strings">;
+} PTR_NAMES_HEADER <name="Names Header", read=Str("%u Names | %u bytes", this.namesCount, this.namesBlockSize)>;
+
+typedef struct { string Name; } PTR_ASSET_NAME <read=this.Name, optimize=false>;
+
+typedef struct {
+    uint nameIndex        <name="File Name Index",          comment="Index into the names string pool">;
+    uint dataOffset       <name="File Data Offset",         comment="Absolute byte offset into the paired .PKR">;
+    uint sizeCompressed   <name="File Size (Compressed)",   comment="Stored size in the .PKR">;
+    uint sizeUncompressed <name="File Size (Decompressed)", comment="Stored raw when it equals the compressed size, Otherwise raw DEFLATE">;
+} PTR_FILE_ENTRY <name="File Entry", read=Str("%s | Offset: %u | Compressed: %u | Uncompressed: %u",
+                                             (this.nameIndex < TANGO_PTR_INDEX.namesHeader.namesCount ? TANGO_PTR_INDEX.Names[this.nameIndex].Name : "INVALID ASSET NAME INDEX"),
+                                              this.dataOffset, this.sizeCompressed, this.sizeUncompressed), optimize=false>;
+
+// The trailing six bytes are ushort + uint here. ushort + ushort + ushort fits every sample equally well because the top half of the start index is always zero.
+// uint was chosen because the group entry below uses uint for the identical count and start pair and because a ushort start would cap an archive at 65535 file entries.
+typedef struct {
+    uint   nameIndex      <name="Resource Name Index", comment="Index into the names string pool">;
+    uint   typeIndex      <name="Resource Type Index", comment="Index into the names string pool; the declared type, e.g. material, md6Def, image">;
+    ushort fileCount      <name="File Count",          comment="Number of file entries owned by this resource; 0 is legal for runtime-only resources">;
+    uint   fileStartIndex <name="File Start Index",    comment="First index into the file table; only meaningful when File Count is non-zero">;
+} PTR_RESOURCE_ENTRY <name="Resource Entry", read=Str("%s : %s | Files: %u @ %u", (this.typeIndex < TANGO_PTR_INDEX.namesHeader.namesCount ? TANGO_PTR_INDEX.Names[this.typeIndex].Name : "INVALID TYPE NAME INDEX"),
+                                                                                  (this.nameIndex < TANGO_PTR_INDEX.namesHeader.namesCount ? TANGO_PTR_INDEX.Names[this.nameIndex].Name : "INVALID ASSET NAME INDEX"),
+                                                                                   this.fileCount, this.fileStartIndex), optimize=false>;
+
+typedef struct {
+    uint nameIndex      <name="Group Name Index",      comment="Index into the names string pool">;
+    uint referenceCount <name="Reference Count",       comment="Number of entries consumed from the group reference table">;
+    uint referenceStart <name="Reference Start Index", comment="First index into the group reference table">;
+} PTR_GROUP_ENTRY <name="Group Entry", read=Str("%s | Resources: %u @ %u", (this.nameIndex < TANGO_PTR_INDEX.namesHeader.namesCount ? TANGO_PTR_INDEX.Names[this.nameIndex].Name : "INVALID GROUP NAME INDEX"),
+                                                                            this.referenceCount, this.referenceStart), optimize=false>;
+
+//------------------------------------------------------------------------------------
+
+local uint probeSignature <hidden=true> = (FileSize() >= 4) ? ReadUInt(0) : 0;
+local uint probeVersion   <hidden=true> = (FileSize() >= 8) ? ReadUInt(4) : 0xFFFFFFFF;
+local int  isPackage      <hidden=true> = (probeSignature == 0xFCBA1183);
+local int  isContainer    <hidden=true> = ((probeSignature >> 24) == 0xFA) && (probeVersion == 1);
+
+if (isPackage) {
+    struct {
+        PKR_HEADER Header;
+        local uint64 blobRegionStart <hidden=true> = FTell();
+        local uint64 blobRegionSize  <hidden=true> = FileSize() - blobRegionStart;
+        if (blobRegionSize > 0) ubyte packedData[blobRegionSize] <name="Packed File Data", comment="Blobs back to back, no padding; offsets and sizes come from the paired .ptr">;
+    } TANGO_PKR <name="Tango Gameworks STEM Engine .PKR Archive Data">;
+} else if (isContainer) {
+    struct {
+        PTR_HEADER Header;
+        local uint64 payloadStart <hidden=true> = FTell();
+        local uint64 payloadSize  <hidden=true> = FileSize() - payloadStart;
+        if (payloadSize > 0) ubyte deflateStream[payloadSize] <name="Deflate Stream", comment="Single raw DEFLATE stream (windowBits -15), runs to EoF with no trailing data">;
+    } TANGO_PTR <name="Tango Gameworks STEM Engine .PTR Archive Index (Compressed)">;
+} else {
+    struct {
+        PTR_INDEX_HEADER indexHeader;
+
+        if (indexHeader.fileOrderCount > 0) PTR_FILE_ORDER_TABLE fileOrder;
+        if (indexHeader.referenceCount > 0) PTR_REFERENCE_TABLE  groupReferences;
+
+        PTR_NAMES_HEADER namesHeader;
+        if (namesHeader.namesCount > 0)     PTR_ASSET_NAME       Names[namesHeader.namesCount];
+
+        if (indexHeader.fileCount     > 0)  PTR_FILE_ENTRY       fileEntries[indexHeader.fileCount];
+        if (indexHeader.resourceCount > 0)  PTR_RESOURCE_ENTRY   resourceEntries[indexHeader.resourceCount];
+        if (indexHeader.groupCount    > 0)  PTR_GROUP_ENTRY      groupEntries[indexHeader.groupCount];
+
+        local uint64 trailingBytes <hidden=true> = FileSize() - FTell();
+        if (trailingBytes > 0) ubyte Unaccounted[trailingBytes] <name="Unaccounted Trailing Data", comment="Should be empty; A non-empty run means the layout doesn't hold for this build">;
+    } TANGO_PTR_INDEX <name="Tango Gameworks STEM Engine .PTR Archive Index (Uncompressed)">;
+}
+
+//------------------------------------------------------------------------------------

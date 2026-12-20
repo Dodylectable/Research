@@ -1,0 +1,116 @@
+//------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: BModel.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering VOID Engine's static model format
+//  Category: Models
+// File Mask: *.bmodel
+//  ID Bytes: 42 54 52 49
+//   History: 
+//------------------------------------------------------------------
+
+LittleEndian();
+#include "../Common.bt"
+
+//-------------------------------------------------------------------------------------------------------------------------------------
+// GAME DETECTION
+//-------------------------------------------------------------------------------------------------------------------------------------
+// DEATHLOOP opens with a bare uint32 stamp.
+// Dishonored 2 / Death of The Outsider open with the ASCII magic "1LMB" (Which is "BML1" stored byte-reversed.)
+// Each D2/DoTO sub-mesh is then terminated with "BML1" the right way round; The two act as start/end sentinels around the mesh block.
+//-------------------------------------------------------------------------------------------------------------------------------------
+
+local int g_IsDishonored <hidden=true> = (ReadString(0, 4) == "1LMB");
+
+typedef struct {
+    VEC3F      Positions;
+    VEC2HF     UV1;
+    VEC2HF     UV2;
+    VEC4SBN    Normals;
+    VEC4SBN    Tangents;
+    COLOR_RGBA vertexColor <name="Vertex Color", comment="Linear Colorspace", format=hex>;
+} BTRI_VERTEX;
+
+typedef struct {
+    PString32 materialPath      <name="Material Path (Uncooked)", comment="Check master_resources.index for the cooked path">;
+    uint      materialMeshIndex <name="Material Mesh Index",      comment="Corresponds with the order of submeshes in the file">;
+    uint      vertexStart       <name="Vertex Start",             comment="Where the material starts on the mesh">;
+    uint      vertexEnd         <name="Vertex End",               comment="Where the material ends on the mesh">;
+} BTRI_MATERIAL <read=Str("%s | Vertex Start: %u | Vertex End: %u", this.materialPath.actualString, this.vertexStart, this.vertexEnd)>;
+
+//------------------------------------------------------------------
+
+typedef struct {
+    if (g_IsDishonored) {
+        char Magic[4] <name="Magic",     comment="1LMB, Byte Reversed">;
+        uint headerID <name="Header ID", comment="Opaque per-resource ID / hash. Doesn't match CRC32/FNV/djb2/sdbm of any path string. Copy it verbatim from the asset you are replacing.", format=hex>;
+
+        // A static mesh obviously has no skeleton so this string length field is always 0 and no string follows it.
+        uint skeletonPathLength <name="Skeleton Path Length", comment="Always 0; Static meshes have no skeleton obviously lol">;
+    } else {
+        uint  Magic                 <name="Magic", comment="Format/Version Stamp (Always 0x19847D60)", format=hex>;
+        float unknownHeaderValue_A  <name="Unknown Header Value A", comment="Always 1">;
+        float unknownHeaderValue_B  <name="Unknown Header Value B", comment="Always -1">;
+    }
+    uint meshCount <name="Mesh Count">;
+} BTRI_HEADER <read=Str("%u Meshes", this.meshCount)>;
+
+typedef struct {
+    // DEATHLOOP Only, D2/DoTO rely on file order instead.
+    if (!g_IsDishonored) ushort meshIndex <name="Mesh Index">;
+
+    PString32 materialPath <name="Material Path (Uncooked)", comment="Check master_resources.index for the cooked path">;
+
+    // Same field as BMD6Model's subMeshCategory, Static props have no body-part semantics so this is always -1 (0xFFFFFFFF) aka no category.
+    int subMeshCategory <name="Sub-Mesh Category", comment="Always -1 on static meshes (No Category).">;
+
+    char   Magic[4]          <name="Magic", comment="Should be BTRI">;
+    ushort BTRIVersionMajor  <name="BTRI Chunk Version Major", comment="Always 2">;
+    ushort BTRIVersionMinor  <name="BTRI Chunk Version Minor", comment="Always 1">;
+
+    // Written twice back to back. Identical in every known file. The second is probably the declaration for a second vertex stream that these games never use separately.
+    uint   vertexDeclarationID           <name="Vertex Declaration ID (Mesh Flags)", comment="1: Static: Position + 2 UVs + Normal + Tangent + Color; 32-byte interleaved stride">;
+    uint   vertexDeclarationID_Secondary <name="Vertex Declaration ID (Secondary)",  comment="Always identical to the primary in every file">;
+
+    // Vertex Dequantization. Identity in every shipped asset (Positions cook to float, UVs to hfloat) but the engine still applies them despite being unutilized:
+    //     finalPosition = rawPosition * vertexPositionScale + vertexPositionBias
+    //     finalUV       = rawUV       * UVScale       + UVBias
+    // Non-identity values here would mean a compressed vertex declaration.
+    VEC3F  vertexPositionScale <name="Vertex Position Scale", comment="Unutilized, Always stored as (1, 1, 1)">;
+    VEC3F  vertexPositionBias  <name="Vertex Position Bias",  comment="Unutilized, Always stored as (0, 0, 0)">;
+    VEC2F  UVScale             <name="UV Scale",              comment="Unutilized, Always stored as (1, 1)">;
+    VEC2F  UVBias              <name="UV Bias",               comment="Unutilized, Always stored as (0, 0)">;
+
+    uint   vertexCount   <name="Vertex Count">;
+
+    // Zero in every sample of both formats. Sits where counts for extra vertex streams (morph targets / a second position stream) would go. Reserved.
+    uint   reservedStreamCounts[2] <name="Reserved Stream Counts", comment="Always 0", format=hex>;
+
+    if (vertexCount > 0) BTRI_VERTEX vertexData[vertexCount] <name="Vertex Data", optimize=false>;
+
+    uint faceCount <name="Index Count", comment="Raw Index Count, Divide by 3 for triangles">;
+    if (faceCount > 0) VEC3US Triangles[faceCount / 3] <optimize=false>;
+
+    VEC3F meshBoundingBoxMinimum <name="Total Mesh Bounding Box Minimum">;
+    VEC3F meshBoundingBoxMaximum <name="Total Mesh Bounding Box Maximum">;
+
+    uint  subMeshReserved <name="Sub-Mesh Reserved", comment="Always 0", format=hex>;
+
+    // D2/DoTO close each sub-mesh with the file magic the right way round.
+    if (g_IsDishonored) char endMagic[4] <name="Sub-Mesh End Magic", comment="Always 'BML1'">;
+} BTRI_MESH <read=Str("%s | %u Vertices | %u Faces", this.materialPath.actualString, this.vertexCount, this.faceCount / 3)>;
+
+//------------------------------------------------------------------
+
+struct {
+    BTRI_HEADER Header;
+    if (Header.meshCount > 0) BTRI_MESH Mesh[Header.meshCount] <optimize=false>;
+
+    uint materialCount <name="Material Count">;
+    if (materialCount > 0)    BTRI_MATERIAL Material[materialCount] <optimize=false>;
+} BMODEL <name="Arkane Studios VOID Engine .BModel Static Mesh">;
+
+//------------------------------------------------------------------
+

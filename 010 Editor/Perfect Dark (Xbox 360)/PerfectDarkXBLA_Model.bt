@@ -93,17 +93,17 @@ typedef struct {
     VEC3F  Position;
     VEC2F  UV;
     VEC3F  Normal;
-    VEC4UB vertexColor         <name="Vertex Color", comment="ARGB, Linear Colorspace">;
+    COLOR_ARGB vertexColor     <name="Vertex Color", comment="ARGB, Linear Colorspace">;
     VEC2F  boneWeights         <name="Bone Weights", comment="Third weight is obtained by doing (1.0 - Weight0 - Weight1)", read=ReadCorrectBoneWeights>;
     VEC3UB boneIndices         <name="Bone Indices">;
     ubyte  subMeshGroupRelated <name="Submesh Group Related Value", comment="Not on Static Meshes">;
 } PDXBLA_MODEL_VERTEX_SKELETAL;
 
 typedef struct {
-    VEC3F  Position;
-    VEC2F  UV;
-    VEC3F  Normal;
-    VEC4UB vertexColor <name="Vertex Color", comment="ARGB, Linear Colorspace">;
+    VEC3F      Position;
+    VEC2F      UV;
+    VEC3F      Normal;
+    COLOR_ARGB vertexColor <name="Vertex Color", comment="ARGB, Linear Colorspace">;
 } PDXBLA_MODEL_VERTEX_STATIC;
 
 //------------------------------------------------------------------------------------
@@ -130,12 +130,12 @@ struct {
 
     struct {
         FSeek(Header.vertexBufferOffset);
-        if (IS_SKELETAL) { PDXBLA_MODEL_VERTEX_SKELETAL Vertices[Header.vertexCount] <name="Vertices", optimize=false>; }
-        else             { PDXBLA_MODEL_VERTEX_STATIC   Vertices[Header.vertexCount] <name="Vertices", optimize=false>; }
+        if (IS_SKELETAL) { PDXBLA_MODEL_VERTEX_SKELETAL Vertices[Header.vertexCount] <optimize=false>; }
+        else             { PDXBLA_MODEL_VERTEX_STATIC   Vertices[Header.vertexCount] <optimize=false>; }
 
         if (Header.subMeshCount > 0) { TOTAL_FACES = subMeshData.subMeshes[Header.subMeshCount - 1].firstFace + subMeshData.subMeshes[Header.subMeshCount - 1].faceCount; }
         FSeek(Header.faceBufferOffset);
-        if (TOTAL_FACES > 0) VEC3US Triangles[TOTAL_FACES] <name="Faces", optimize=false>;
+        if (TOTAL_FACES > 0) VEC3US Triangles[TOTAL_FACES] <optimize=false>;
     } Geometry;
 } PDXBLA_MODEL <name="Perfect Dark XBLA Model">;
 

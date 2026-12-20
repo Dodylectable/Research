@@ -1,0 +1,373 @@
+//-------------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: BSP.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering the BSP levels from Daredevil: The Man Without Fear
+//  Category: Maps / Levels
+// File Mask: *.bsp
+//  ID Bytes: 0B 00 00 00 | FF FF 03 18
+//   History:
+//-------------------------------------------------------------------------------------------
+
+// A RenderWare 3.6.0.3 world sector stream:
+//     These are PS2 native worlds; Geometry can live either in the classic platform-independent sector arrays
+//     or in a PS2 VIF/DMA "native data" packet depending on the world's set flags. (See rpWORLD* below)
+
+//  Layout (RenderWare chunk = { uint type; uint Size; uint libraryID } + body)
+//  ------------------------------------------------------------------------
+//    World (0x0B)
+//      Struct (0x01)               world header: flags + counts + bounding box (64 bytes)
+//      MaterialList (0x08)
+//        Struct (0x01)             materialCount + shared-material index array
+//        Material (0x07) x N       only entries whose index == -1 are stored; A non-negative index reuses an earlier Material
+//          Struct (0x01)           flags, RGBA, isTextured, surface props
+//          Texture (0x06)          filter/addressing + String (0x02) = TXD name
+//          Extension (0x03)
+//      < BSP TREE >                A recursive tree of:
+//         PlaneSection  (0x0A)     interior node: split axis/value + two children
+//         AtomicSection (0x09)     leaf node: one renderable sector
+//           Struct (0x01)          matListWindowBase, triangleCount, vertexCount, bounding box, then (only if NOT native) vertex / Color / UV / tri arrays inline
+//           Extension (0x03)
+//             BinMeshPLG   (0x50E) per-mesh { indexCount, materialIndex }. In a native world there are no index arrays: Each mesh is a strip whose length is indexCount and whose material is the absolute slot in materialIndex in the same order as the VIF batches.
+//                                  Classic worlds append uint indices.
+//             NativeData   (0x510) PS2 geometry. NOT one blob: after the inner Struct header and platform id it is a table of meshCount (== BinMeshPLG.meshCount) SPLITS: { uint size; uint meshType; ubyte raw[size] }
+//                                  meshType 1 = normal render mesh; other values are auxiliary / shadow meshes (some maps store position-only or V4-32 geometry there).
+//                                  raw is a VIF packet (STCYCL + UNPACK batches).
+//      Extension (0x03)            world-level plugin data (often empty)
+
+//  What the flags decide
+//  ---------------------
+//    rpWORLDNATIVE (0x01000000) set -> sector Struct is header only (44 bytes); all geometry is in NativeData (0x510).
+//    rpWORLDNATIVE clear            -> sector Struct carries inline arrays: positions, [normals], [prelit RGBA], [uv], [uv2], then triangles.
+//                                      Presence of each optional array follows the TEXTURED/ PRELIT/NORMALS/TEXTURED2 flags.
+//
+//  Triangle record (inline arrays)  : { ushort v0; ushort v1; ushort v2; ushort matIndex }
+//  Native VIF batch (per strip)     : STCYCL, UNPACK V3-32 (pad 0x68) or V4-32 (pad 0x6C) for pos, UNPACK V2-32 (uv), UNPACK V4-8 (RGBA), UNPACK V3-8 (normal) then DMA/MSCAL to kick.
+//                                     Strip restarts are encoded as doubled vertices and not a VIF code.
+
+//  The NativeData split table (size + meshType per mesh) is always parsed so the mesh types are visible.
+//  Set DECODE_NATIVE = 1 to also walk the VIF codes inside each split's raw packet (annotated, heavy on large levels)
+//  DECODE_NATIVE = 0 keeps each split's packet as a single blob.
+//------------------------------------------------------------------------------
+
+LittleEndian();
+#include "../Common.bt"
+
+// ------------------------------------------------------------------------------------------------------------------------------------
+// Walk the PS2 NativeData (0x510) VIF stream and annotate each UNPACK (1) or keep it as a single raw blob (0).
+// VIF decoding multiplies node counts on large levels; Keep it off unless you are specifically inspecting a sector's native geometry.
+// ------------------------------------------------------------------------------------------------------------------------------------
+local int DECODE_NATIVE <hidden=true> = 0;
+
+// ---- RenderWare Chunk IDs -------------------------------
+typedef enum <uint> {
+    RW_STRUCT      = 0x01,  // Container header / raw struct payload.
+    RW_STRING      = 0x02,  // Null-terminated (padded) ASCII string.
+    RW_EXTENSION   = 0x03,  // Holds plugin sub-chunks.
+    RW_TEXTURE     = 0x06,  // Filter/addressing flags + name + mask strings.
+    RW_MATERIAL    = 0x07,  // Color + textured flag + surface properties.
+    RW_MATERIALLST = 0x08,  // materialCount + shared-material index array.
+    RW_ATOMICSECT  = 0x09,  // BSP leaf: a renderable world sector.
+    RW_PLANESECT   = 0x0A,  // BSP interior node: split plane + two children.
+    RW_WORLD       = 0x0B,  // Root world chunk.
+    RW_BINMESHPLG  = 0x50E, // Tri-strip / tri-list index buffer plugin.
+    RW_NATIVEDATA  = 0x510  // PS2 native VIF/DMA geometry plugin.
+} RW_CHUNK_ID;
+
+const uint RW_VERSION <hidden=true> = 0x1803FFFF; // RenderWare 3.6.0.3
+
+// ---- rpWorld Format Flags -------------------------------
+const uint F_TRISTRIP  <hidden=true> = 0x00000001;
+const uint F_POSITIONS <hidden=true> = 0x00000002;
+const uint F_TEXTURED  <hidden=true> = 0x00000004;
+const uint F_PRELIT    <hidden=true> = 0x00000008;
+const uint F_NORMALS   <hidden=true> = 0x00000010;
+const uint F_LIGHT     <hidden=true> = 0x00000020;
+const uint F_MODULATE  <hidden=true> = 0x00000040;
+const uint F_TEXTURED2 <hidden=true> = 0x00000080;
+const uint F_NATIVE    <hidden=true> = 0x01000000;
+
+//---------
+// Helpers
+//---------
+
+typedef struct {
+    RW_CHUNK_ID Type      <name="Type">;
+    uint        Size      <name="Body Size", comment="Bytes following this 12-byte header">;
+    uint        libraryID <name="Library ID", comment="0x1803FFFF = RenderWare 3.6.0.3", format=hex>;
+} RW_HEADER <read=Str("%s | %u bytes", EnumToString(this.Type), this.Size)>;
+
+typedef struct { // (Type must already be known to be 0x02).
+    RW_HEADER Header;
+    if (Header.Size > 0) char Value[Header.Size] <name="Value">;
+} RW_STRING_CHUNK <read=Str("\"%s\"", exists(this.Value) ? this.Value : "")>;
+
+// Read a flag summary string for the world header.
+string ReadWorldFlags(uint Flag) {
+    local string Str = "";
+    if (Flag & F_TRISTRIP)  Str += "TRISTRIP ";
+    if (Flag & F_POSITIONS) Str += "POS ";
+    if (Flag & F_TEXTURED)  Str += "TEX ";
+    if (Flag & F_PRELIT)    Str += "PRELIT ";
+    if (Flag & F_NORMALS)   Str += "NORM ";
+    if (Flag & F_LIGHT)     Str += "LIGHT ";
+    if (Flag & F_MODULATE)  Str += "MODULATE ";
+    if (Flag & F_TEXTURED2) Str += "TEX2 ";
+    if (Flag & F_NATIVE)    Str += "NATIVE ";
+    return Str;
+}
+
+//----------------------------------------------------------------------------------
+// World header (The World's first child Struct, Exactly 64 bytes for this build)
+//----------------------------------------------------------------------------------
+typedef struct {
+    RW_HEADER Header              <name="Structure Header">;
+    uint      rootIsWorldSector   <name="Root Is World Sector?">;
+    VEC3F     inverseWorldOrigin  <name="Inverse World Origin">;
+    uint      triangleCount       <name="Triangle Count">;
+    uint      vertexCount         <name="Vertex Count">;
+    uint      planeSectorCount    <name="Plane Sector Count">;
+    uint      atomicSectorSize    <name="Atomic Sector Count">;
+    uint      collisionSectorSize <name="Collision Sector Size">;
+    uint      worldFlags          <name="World Flags", format=hex, comment="rpWORLD* format bits">;
+    VEC3F     bbInf               <name="BBox Inf">;
+    VEC3F     bbSup               <name="BBox Sup">;
+} WORLD_HEADER <read=Str("Flags: 0x%08X [%s] | %u Vertices | %u Triangles | %u Sectors",
+                         this.worldFlags, ReadWorldFlags(this.worldFlags), this.vertexCount, this.triangleCount, this.atomicSectorSize)>;
+
+// The active world flags published so section structs can read the geometry layout.
+local uint gWorldFlags <hidden=true> = 0;
+local uint gNumSplits  <hidden=true> = 0; // BinMeshPLG mesh count -> NativeData split count
+
+//---------------------------------
+// Material list and its materials
+//---------------------------------
+typedef struct {
+    RW_HEADER Header <name="Texture Header">;
+    struct {
+        RW_HEADER Header <name="Struct Header">;
+        uint  filterAddressing <name="Filter / Addressing", format=hex>;
+    } TextureStruct;
+    RW_STRING_CHUNK Name <name="Texture Name", comment="TXD lookup key">;
+    RW_STRING_CHUNK Mask <name="Mask Name">;
+    RW_HEADER textureExtensionHeader <name="Extension Header">;
+    if (textureExtensionHeader.Size > 0) ubyte TextureExt[textureExtensionHeader.Size] <name="Extension Data">;
+} RW_TEXTURE_CHUNK <read=Str("Texture \"%s\"", exists(this.Name.Value) ? this.Name.Value : "")>;
+
+typedef struct {
+    RW_HEADER Header <name="Material Header">;
+    local int64 matEnd <hidden=true> = FTell() + Header.Size;
+
+    struct {
+        RW_HEADER Header     <name="Struct Header">;
+        uint      Flags      <format=hex>;
+        VEC4UB    Color;
+        uint      Unused;
+        int       isTextured <name="Is Textured?">;
+        if (Header.Size >= 28) VEC3F surfaceProps <name="Surface Props", comment="(amb, spec, diff)">;
+    } MaterialStruct;
+
+    // Optional Texture then a (possibly empty) Extension - walk whatever remains.
+    local ubyte peek <hidden=true>;
+    while (FTell() + 12 <= matEnd) {
+        peek = ReadUInt(FTell());
+        if (peek == RW_TEXTURE)        { RW_TEXTURE_CHUNK Texture; }
+        else if (peek == RW_EXTENSION) {
+            RW_HEADER ExtHeader <name="Extension Header">;
+            if (ExtHeader.Size > 0) ubyte ExtData[ExtHeader.Size] <name="Extension Data">;
+        }
+        else break;
+    }
+    if (FTell() < matEnd) FSkip(matEnd - FTell()); // defensive
+} RW_MATERIAL_CHUNK <read=Str("Material rgba=(%u,%u,%u,%u) tex=%d",
+        this.MaterialStruct.Color.X, this.MaterialStruct.Color.Y,
+        this.MaterialStruct.Color.Z, this.MaterialStruct.Color.W,
+        this.MaterialStruct.isTextured)>;
+
+typedef struct {
+    RW_HEADER Header <name="MaterialList Header">;
+    struct {
+        RW_HEADER Header        <name="Struct Header">;
+        int       materialCount <name="Material Slot Count">;
+        if (materialCount > 0) int matIndex[materialCount] <name="Shared Material Index", comment="-1 = own Material chunk follows; >=0 = reuse slot">;
+    } MaterialListStruct;
+
+    // Only the -1 slots have their own Material chunk.
+    local int i <hidden=true>;
+    local int stored <hidden=true> = 0;
+    for (i = 0; i < MaterialListStruct.materialCount; i++) {
+        if (MaterialListStruct.matIndex[i] < 0) { RW_MATERIAL_CHUNK Material; stored++; }
+    }
+} RW_MATERIALLIST_CHUNK <read=Str("%d slots, %d stored materials", this.MaterialListStruct.materialCount, this.stored)>;
+
+//-------------------------------------------------------------------------------
+// PS2 NativeData (0x510) VIF stream - optional deep walk (DECODE_NATIVE == 1)
+//-------------------------------------------------------------------------------
+// UNPACK VIFcode = { ushort imm ; ubyte num ; ubyte CMD }
+// CMD = 0b(mask)11_VN_VL where VN = components-1 (0..3), VL = 32/16/8/reserved bit width. We annotate each.
+typedef struct {
+    uint code <name="VIFcode", format=hex>;
+    local uint CMD  <hidden=true> = (code >> 24) & 0xFF;
+    local uint num  <hidden=true> = (code >> 16) & 0xFF;
+    local uint base <hidden=true> = CMD & 0x7F;
+    local uint comps<hidden=true> = ((base >> 2) & 3) + 1;
+    local uint vl   <hidden=true> = base & 3;
+    local uint bits <hidden=true> = (vl == 0) ? 32 : (vl == 1) ? 16 : (vl == 2) ? 8 : 5;
+    local uint eb   <hidden=true> = (bits == 32) ? comps*4 : (bits == 16) ? comps*2 : (bits == 8) ? comps : ((comps*5+7)/8);
+    if ((base & 0x60) == 0x60 && num > 0) {
+        ubyte payload[num * eb] <name="Unpacked Data">;
+        Align(4); // realign to next VIFcode
+    }
+} VIF_UNPACK <read=Str("UNPACK V%u-%u num=%u%s", this.comps, this.bits, this.num, (this.CMD & 0x80) ? " (masked)" : "")>;
+
+typedef struct(int64 dataEnd) {
+    // Called on ONE split's raw VIF packet (the NativeData split table reads the chunk header, inner Struct header and platform id itself).
+    // We walk VIF codes and annotate each UNPACK: Position is V3-32 (pad 0x68) or V4-32 (pad 0x6C) | UV is V2-32 | Color V4-8 RGBA | Normal V3-8.
+    // Strip restarts are encoded as doubled vertices in the data and not as a VIF code.
+    local uint w <hidden=true>;
+    local uint CMD <hidden=true>;
+    while (FTell() + 4 <= dataEnd) {
+        w   = ReadUInt(FTell());
+        CMD = (w >> 24) & 0xFF;
+        if ((CMD & 0x60) == 0x60 && ((w >> 16) & 0xFF) > 0 && (CMD & 0x80) == 0) { VIF_UNPACK Unpack; }
+        else { FSkip(4); }
+    }
+} NATIVE_VIF/*(int64 dataEnd)*/;
+
+//---------------------------------------------------------------------------------------------------
+// AtomicSection - A renderable leaf sector. Reads inline arrays when the world is NOT native
+// Otherwise the Struct is header-only and geometry lives in NativeData.
+//---------------------------------------------------------------------------------------------------
+typedef struct {
+    RW_HEADER Header <name="AtomicSection Header">;
+    local int64 sectionEnd <hidden=true> = FTell() + Header.Size;
+
+    struct {
+        RW_HEADER Header        <name="Struct Header">;
+        local int64 structEnd   <hidden=true> = FTell() + Header.Size;
+        uint  matListWindowBase <name="Material Window Base">;
+        uint  triangleCount     <name="Triangle Count">;
+        uint  vertexCount       <name="Vertex Count">;
+        VEC3F bbInf;
+        VEC3F bbSup;
+        uint  unused1;
+        uint  unused2;
+
+        // Inline arrays only when the world is not native AND the Struct actually carries a body beyond the 44-byte header.
+        if (!(gWorldFlags & F_NATIVE) && Header.Size > 44) {
+            if (vertexCount > 0) {
+                VEC3F Positions[vertexCount];
+                if (gWorldFlags & F_NORMALS)   VEC3F  Normals[vertexCount];
+                if (gWorldFlags & F_PRELIT)    VEC4UB prelitRGBA[vertexCount] <name="Prelit Colors">;
+                if (gWorldFlags & F_TEXTURED)  VEC2F  texCoords[vertexCount]  <name="UV1">;
+                if (gWorldFlags & F_TEXTURED2) VEC2F  texCoords2[vertexCount] <name="UV2">;
+            }
+            if (triangleCount > 0) { struct { VEC3US Indices; ushort materialIndex; } Triangles[triangleCount] <optimize=true>; }
+        }
+        if (FTell() < structEnd) FSkip(structEnd - FTell()); // Padding if there is
+    } SectionStruct;
+
+    // Extension: BinMeshPLG index buffer + PS2 NativeData geometry.
+    if (FTell() + 12 <= sectionEnd && ReadUInt(FTell()) == RW_EXTENSION) {
+        RW_HEADER ExtHeader <name="Extension Header">;
+        local int64 extEnd <hidden=true> = FTell() + ExtHeader.Size;
+        local uint  ct     <hidden=true>;
+        while (FTell() + 12 <= extEnd) {
+            ct = ReadUInt(FTell());
+            if (ct == RW_BINMESHPLG) {
+                // NOTE: In a PS2-native world the BinMeshPLG carries NO index arrays
+                // Each mesh is just { indexCount (= strip length) materialIndex (ABSOLUTE material-list slot) }.
+                // The strip's actual vertex data lives in the NativeData VIF block in the same mesh order. Only classic (inline) worlds append indices.
+                struct {
+                    RW_HEADER Header  <name="BinMeshPLG Header">;
+                    uint Flags        <name="Flags", comment="0: Triangle List | 1: Triangle Strip", format=hex>;
+                    uint meshCount    <name="Mesh Count">;
+                    uint totalIndices <name="Total Indices">;
+                    struct {
+                        uint indexCount    <name="Index Count",    comment="Native: Strip length">;
+                        uint materialIndex <name="Material Index", comment="Native: Absolute slot">;
+                        if (!(gWorldFlags & F_NATIVE) && indexCount > 0) uint Indices[indexCount];
+                    } Mesh[meshCount] <optimize=false>;
+                } BinMeshPLG <read=Str("%u Meshes, %u Indices", this.meshCount, this.totalIndices)>;
+                gNumSplits = BinMeshPLG.meshCount; // Native: 1 split per mesh
+            }
+            else if (ct == RW_NATIVEDATA) {
+                // -------------------------------------------------------------
+                // PS2 NativeData: The geometry isn't one blob. After the inner Struct header and the platform ID
+                // It's a table of exactly gNumSplits entries (One per BinMeshPLG mesh, Same ordering):
+                //     uint size       bytes of VIF packet that follow
+                //     uint meshType   1 = normal render mesh; other values are auxiliary/shadow meshes (position-only or V4-32 geometry) that some maps carry and that must be treated separately.
+                //     ubyte raw[size] the VIF packet (STCYCL + UNPACK batches)
+                // Each raw packet holds pos (V3-32 pad 0x68, or V4-32 pad 0x6C) then UV (addr 1), Color (addr 2), normal (addr 3).
+                // -------------------------------------------------------------
+                struct {
+                    RW_HEADER Header       <name="NativeData Header">;
+                    local int64 natEnd     <hidden=true> = FTell() + Header.Size;
+                    RW_HEADER InnerStruct  <name="Inner Struct Header", comment="Size here is the VU-memory allocation, not a file size">;
+                    uint Platform          <comment="4: PS2">;
+                    local uint s <hidden=true>;
+                    struct {
+                        uint Size     <name="Split Size", comment="Bytes of VIF packet">;
+                        uint meshType <name="Mesh Type", comment="1: Render Mesh | Other = Shadow/Auxiliary", format=hex>;
+                        if (DECODE_NATIVE && Size > 0) { NATIVE_VIF VIF(FTell() + Size); }
+                        else if (Size > 0) { ubyte VIFData[Size] <name="VIF Packet">; }
+                    } Split[gNumSplits] <optimize=false, read=Str("type=%u | %u bytes %s", this.meshType, this.Size, (this.meshType != 1) ? "  <-- shadow/aux" : "")>;
+                    if (FTell() < natEnd) FSkip(natEnd - FTell()); // Padding if there is
+                } NativeData <name="NativeData (PS2 split table)", read=Str("%u splits, platform %u", gNumSplits, this.platform)>;
+            }
+            else {
+                RW_HEADER ChildHeader <name="Extension Child Header">;
+                if (ChildHeader.Size > 0) ubyte ChildData[ChildHeader.Size] <name="Child Data">;
+            }
+        }
+    }
+    if (FTell() < sectionEnd) FSkip(sectionEnd - FTell()); // Defensive
+} ATOMIC_SECTION <read=Str("Sector: %u verts, %u tris", this.SectionStruct.vertexCount, this.SectionStruct.triangleCount)>;
+
+//------------------------------------------------------------------------------
+// The BSP tree node. PlaneSection is an interior split with two child sections
+// the child is itself a WORLD_SECTION (recursion). AtomicSection is a leaf.
+//------------------------------------------------------------------------------
+typedef struct {
+    local uint kind <hidden=true> = ReadUInt(FTell());
+    if (kind == RW_PLANESECT) {
+        RW_HEADER Header <name="PlaneSection Header">;
+        struct {
+            RW_HEADER Header         <name="Struct Header">;
+            uint  planeType          <name="Plane Type", comment="0:X | 1:Y | 2:Z | Split Axis">;
+            float Value              <name="Split Value">;
+            uint  leftIsWorldSector  <name="Left Is World Sector?">;
+            uint  rightIsWorldSector <name="Right Is World Sector?">;
+            float leftValue          <name="Left Plane Value">;
+            float rightValue         <name="Right Plane Value">;
+        } PlaneStruct;
+        struct WORLD_SECTION leftChild;  // recurse
+        struct WORLD_SECTION rightChild; // recurse
+    } else if (kind == RW_ATOMICSECT) { ATOMIC_SECTION Atomic; }
+    else { Warning("Unexpected BSP node 0x%X at 0x%LX", kind, FTell()); return; }
+} WORLD_SECTION <read=Str("%s", this.kind == RW_PLANESECT ? "PlaneSection" : "AtomicSection")>;
+
+//-------------------------------------------------------------------------------------------
+
+struct {
+    RW_HEADER WorldHeader <name="World Header">;
+    local int64 worldEnd <hidden=true> = FTell() + WorldHeader.Size;
+
+    WORLD_HEADER Header <name="World Struct">;
+    gWorldFlags = Header.worldFlags;
+
+    RW_MATERIALLIST_CHUNK Materials <name="Material List">;
+
+    // BSP tree: One root section (PlaneSection subtree or a single AtomicSection).
+    struct WORLD_SECTION Root <name="BSP Root">;
+
+    // Trailing world-level Extension (Usually empty).
+    if (FTell() + 12 <= worldEnd && ReadUInt(FTell()) == RW_EXTENSION) {
+        RW_HEADER WorldExtHeader <name="World Extension Header">;
+        if (WorldExtHeader.Size > 0) ubyte WorldExtData[WorldExtHeader.Size] <name="World Extension Data">;
+    }
+} DDBSP <name="Daredevil: Man Without Fear World BSP">;
+
+//-------------------------------------------------------------------------------------------

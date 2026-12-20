@@ -1,0 +1,455 @@
+//-------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: BSP38.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering id Software's id Tech 2 (Quake 2) BSP maps
+//  Category: Maps / Levels
+// File Mask: *.bsp
+//  ID Bytes: 49 42 53 50 26 00 00 00
+//   History:
+//-------------------------------------------------------------------------------
+
+LittleEndian();
+#include "../Common.bt"
+
+local int  i        <hidden=true>;
+local quad lumpBase <hidden=true>;
+
+//-------------------------------------------------------------------------------
+// Quake 2 BSP files begin with the 4-byte ASCII magic "IBSP" followed by the
+// version number 38 (0x26) as a uint32. This IBSP prefix is shared by Q3 but
+// not Q1 (which has no magic, just a bare version integer).
+//
+// Key differences from BSP29:
+//  - IBSP magic + explicit version field
+//  - 19 lumps (vs 15 in BSP29)
+//  - Textures are EXTERNAL — the BSP stores only name strings + flags (WAL)
+//  - Lightmaps are RGB 24-bit (3 bytes/luxel) instead of 1-byte greyscale
+//  - EXPLICIT brush and brushside lumps for collision (no clip node BSP)
+//  - Leaf uses cluster (ushort) for PVS lookup and area (ushort) for portals
+//  - Areas and area portals introduced for portal-based leaf connectivity
+//  - Face indices in leaf face table are ushort (same as BSP29)
+//  - Nodes, leaves, faces use int32 for some fields vs short in BSP29
+//  - PVS visibility stores both PVS and PHS (potentially hearable set) offsets
+//
+// Lump index order (fixed, 19 lumps):
+//   0  ENTITIES        Plain-text entity definitions
+//   1  PLANES          Splitting planes
+//   2  VERTICES        World vertex positions (float[3])
+//   3  VISIBILITY      PVS/PHS data (cluster count + offset table + bitfields)
+//   4  NODES           Internal BSP tree nodes
+//   5  TEXINFO         Texture projection axes + name + surface/content flags
+//   6  FACES           Polygon face array
+//   7  LIGHTMAPS       RGB 24-bit lightmap data
+//   8  LEAVES          BSP tree leaves
+//   9  LEAFFACES       Per-leaf face index list (ushort)
+//  10  LEAFBRUSHES     Per-leaf brush index list (ushort)
+//  11  EDGES           Vertex index pairs (ushort[2])
+//  12  SURFEDGES       Signed edge references per face (int32)
+//  13  MODELS          Inline brush models
+//  14  BRUSHES         Convex brush definitions (first side + count + texinfo)
+//  15  BRUSHSIDES      Individual brush face planes + texinfo
+//  16  POP             Unused / padding lump (always empty in shipped maps)
+//  17  AREAS           Area records for areaportal visibility
+//  18  AREAPORTALS     Portal connections between areas
+//
+// Struct size reference:
+//   Plane       = 20 bytes
+//   Vertex      = 12 bytes
+//   Node        = 28 bytes
+//   TexInfo     = 76 bytes
+//   Face        = 20 bytes
+//   Leaf        = 28 bytes
+//   LeafFace    = 2  bytes
+//   LeafBrush   = 2  bytes
+//   Edge        = 4  bytes
+//   SurfEdge    = 4  bytes
+//   Model       = 48 bytes
+//   Brush       = 12 bytes
+//   BrushSide   = 4  bytes
+//   Area        = 8  bytes
+//   AreaPortal  = 8  bytes
+//-------------------------------------------------------------------------------
+
+//-------------------------------------------------------------------------------
+// Lump Directory
+//-------------------------------------------------------------------------------
+
+typedef enum <int> {
+    LUMP_ENTITIES    = 0,
+    LUMP_PLANES      = 1,
+    LUMP_VERTICES    = 2,
+    LUMP_VISIBILITY  = 3,
+    LUMP_NODES       = 4,
+    LUMP_TEXINFO     = 5,
+    LUMP_FACES       = 6,
+    LUMP_LIGHTMAPS   = 7,
+    LUMP_LEAVES      = 8,
+    LUMP_LEAFFACES   = 9,
+    LUMP_LEAFBRUSHES = 10,
+    LUMP_EDGES       = 11,
+    LUMP_SURFEDGES   = 12,
+    LUMP_MODELS      = 13,
+    LUMP_BRUSHES     = 14,
+    LUMP_BRUSHSIDES  = 15,
+    LUMP_POP         = 16,
+    LUMP_AREAS       = 17,
+    LUMP_AREAPORTALS = 18
+} BSP38_LUMP_ID;
+
+typedef struct {
+    uint Offset <name="Offset", comment="Byte offset from start of file">;
+    uint Length <name="Length", comment="Byte length of lump data">;
+} BSP38_LUMPENTRY <read=Str("Offset: %u | Length: %u", this.Offset, this.Length)>;
+
+//-------------------------------------------------------------------------------
+// File Header
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    char Magic[4] <name="Magic",   comment="Must be 'IBSP'">;
+    uint Version  <name="Version", comment="Must be 38 (0x26) for Quake 2">;
+    BSP38_LUMPENTRY Lumps[19] <name="Lump Directory">;
+} BSP38_HEADER;
+
+//-------------------------------------------------------------------------------
+// Plane (LUMP 1)
+// Same layout as BSP29. Type is an axis hint for fast BSP traversal.
+//-------------------------------------------------------------------------------
+
+typedef enum <uint> {
+    PLANE_X    = 0,
+    PLANE_Y    = 1,
+    PLANE_Z    = 2,
+    PLANE_ANYX = 3,
+    PLANE_ANYY = 4,
+    PLANE_ANYZ = 5
+} BSP38_PLANE_TYPE;
+
+typedef struct {
+    VEC3F Normal   <name="Normal",   comment="(A, B, C) of plane equation Ax+By+Cz=D">;
+    float Distance <name="Distance", comment="D component">;
+    BSP38_PLANE_TYPE Type;
+} BSP38_PLANE <read=Str("Normal: (%.2f %.2f %.2f) | Distance: %.2f | Type: %s", this.Normal.X, this.Normal.Y, this.Normal.Z, this.Distance, EnumToString(this.Type))>;
+
+//-------------------------------------------------------------------------------
+// TexInfo (LUMP 5)
+// Q2 texinfo stores axes + offsets (same projection math as Q1), plus the
+// texture name as a 32-char path string (no extension; append ".wal" at load).
+// Surface and contents flags control physics/rendering behavior.
+//-------------------------------------------------------------------------------
+
+// Surface flags (texinfo.flags) — bitfield
+typedef enum <uint> {
+    SURF_LIGHT    = 0x001, // Value is light intensity
+    SURF_SLICK    = 0x002, // Affects player friction (icy surface)
+    SURF_SKY      = 0x004, // Sky box surface
+    SURF_WARP     = 0x008, // Turbulent water warp
+    SURF_TRANS33  = 0x010, // 33% opacity
+    SURF_TRANS66  = 0x020, // 66% opacity
+    SURF_FLOWING  = 0x040, // Scroll along +S axis (conveyor)
+    SURF_NODRAW   = 0x080  // Not rendered but still clips
+} BSP38_SURF_FLAGS;
+
+// Contents flags (texinfo.value) — what the brush volume contains
+typedef enum <uint> {
+    CONTENTS_SOLID       = 0x0001,
+    CONTENTS_WINDOW      = 0x0002, // Translucent but still solid
+    CONTENTS_AUX         = 0x0004,
+    CONTENTS_LAVA        = 0x0008,
+    CONTENTS_SLIME       = 0x0010,
+    CONTENTS_WATER       = 0x0020,
+    CONTENTS_MIST        = 0x0040,
+    CONTENTS_PLAYERCLIP  = 0x10000,
+    CONTENTS_MONSTERCLIP = 0x20000,
+    CONTENTS_ORIGIN      = 0x1000000,
+    CONTENTS_MONSTER     = 0x2000000,
+    CONTENTS_DEADMONSTER = 0x4000000,
+    CONTENTS_DETAIL      = 0x8000000,
+    CONTENTS_TRANSLUCENT = 0x10000000,
+    CONTENTS_LADDER      = 0x20000000
+} BSP38_CONTENTS_FLAGS;
+
+typedef struct {
+    VEC3F sAxis   <name="S Axis", comment="Texture horizontal projection axis">;
+    float sOffset <name="S Offset">;
+    VEC3F tAxis   <name="T Axis", comment="Texture vertical projection axis">;
+    float tOffset <name="T Offset">;
+    BSP38_SURF_FLAGS Flags     <name="Surface Flags">;
+    BSP38_CONTENTS_FLAGS Value <name="Contents Flags">;
+    char textureName[32]       <name="Texture Name", comment="WAL path without extension, e.g. 'e1u1/floor1_1'">;
+    uint nextTexInfo           <name="Next TexInfo", comment="For animated textures: index of next frame; -1 = none">;
+} BSP38_TEXINFO <read=textureName>;
+
+//-------------------------------------------------------------------------------
+// Face (LUMP 6)
+// Layout is very similar to BSP29 but lightmap data is RGB (3 bytes/luxel)
+// and the offset is into the RGB lightmap lump instead of greyscale.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    ushort planeIndex     <name="Plane Index">;
+    ushort side           <name="Side", comment="0 = same as plane normal; 1 = opposite">;
+    uint   firstEdge      <name="First Surf Edge", comment="Index into surfedge lump">;
+    ushort edgeCount      <name="Edge Count">;
+    ushort texInfoIndex   <name="TexInfo Index">;
+    byte   lightStyles[4] <name="Light Styles", comment="Animated light style indices; 0xFF = disabled">;
+    uint   lightmapOffset <name="Lightmap Offset", comment="Byte offset into RGB lightmap lump; -1 = no lmap">;
+} BSP38_FACE;
+
+//-------------------------------------------------------------------------------
+// Node (LUMP 4)
+// Children are int32: positive = node index, negative = -(leaf + 1).
+// Bounding box still uses short (point3s) — same limit as BSP29.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    uint   planeIndex  <name="Plane Index">;
+    VEC2SI Children    <comment="Pos=node idx, neg=-(leaf+1)">;
+    VEC3SS bboxMin     <name="Bounding Box Minimum", comment="AABB min XYZ (short)">;
+    VEC3SS bboxMax     <name="Bounding Box Maximum">;
+    ushort firstFace   <name="First Face", comment="Faces for collision detection (not rendering)">;
+    ushort faceCount   <name="Face Count">;
+} BSP38_NODE;
+
+//-------------------------------------------------------------------------------
+// Leaf (LUMP 8)
+// Q2 adds cluster (for PVS) and area (for areaportal visibility).
+// brush_or is the OR of all brush contents in this leaf (for quick rejection).
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    BSP38_CONTENTS_FLAGS brushOr <name="Brush OR", comment="OR of all brush contents flags in this leaf">;
+    ushort cluster               <name="Cluster", comment="PVS cluster index; 0xFFFF = no vis data">;
+    ushort area                  <name="Area", comment="Areaportal area index">;
+    VEC3SS bboxMin               <name="Bounding Box Minimum">;
+    VEC3SS bboxMax               <name="Bounding Box Maximum">;
+    ushort firstLeafFace         <name="First Leaf Face", comment="Index into leaffaces lump">;
+    ushort leafFaceCount         <name="Leaf Face Count">;
+    ushort firstLeafBrush        <name="First Leaf Brush", comment="Index into leafbrushes lump">;
+    ushort leafBrushCount        <name="Leaf Brush Count">;
+} BSP38_LEAF;
+
+//-------------------------------------------------------------------------------
+// Edge (LUMP 11)
+// Same as BSP29: pair of ushort vertex indices.
+//-------------------------------------------------------------------------------
+
+typedef struct { VEC2US vertexIndex <name="Vertex Indices">; } BSP38_EDGE;
+
+//-------------------------------------------------------------------------------
+// Brush (LUMP 14)
+// Q2 introduced explicit brushes for collision, replacing BSP29's clip nodes.
+// Each brush is a convex polyhedron defined by a set of planar sides.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    uint firstSide  <name="First Side", comment="Index into brushsides lump">;
+    uint sideCount  <name="Side Count">;
+    BSP38_CONTENTS_FLAGS Contents <comment="What this brush volume contains">;
+} BSP38_BRUSH;
+
+//-------------------------------------------------------------------------------
+// BrushSide (LUMP 15)
+// One side of a brush. References a plane and a texinfo for surface properties.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    ushort planeIndex   <name="Plane Index">;
+    short  texInfoIndex <name="TexInfo Index", comment="-1 = no texture info (invisible clip brush)">;
+} BSP38_BRUSHSIDE;
+
+//-------------------------------------------------------------------------------
+// Model (LUMP 13)
+// Inline brush models. Model 0 = world. Models 1..N = func_* entities.
+// No head nodes array like BSP29 — Q2 uses a single BSP root per model.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    VEC3F bboxMin   <name="Bounding Box Minimum">;
+    VEC3F bboxMax   <name="Bounding Box Maximum">;
+    VEC3F origin    <name="Origin", comment="Rotation pivot for dynamic models">;
+    int   headNode  <name="Head Node", comment="Root node of this model's BSP subtree">;
+    uint  firstFace <name="First Face">;
+    uint  faceCount <name="Face Count">;
+} BSP38_MODEL;
+
+//-------------------------------------------------------------------------------
+// Visibility (LUMP 3)
+// Q2 stores both PVS (potentially visible set) and PHS (potentially hearable
+// set) per cluster. The lump begins with a cluster count, followed by an array
+// of (pvs_offset, phs_offset) pairs, then the actual RLE bitfield data.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    uint PVS <name="PVS Offset", comment="Byte offset from lump start to PVS bitfield for this cluster">;
+    uint PHS <name="PHS Offset", comment="Byte offset from lump start to PHS (hearable set) bitfield">;
+} BSP38_VIS_OFFSET <read=Str("PVS Offset: %u | PHS Offset: %u", this.PVS, this.PHS)>;
+
+typedef struct {
+    local quad lumpStart = FTell();
+    uint clusterCount <name="Cluster Count">;
+    BSP38_VIS_OFFSET clusterOffsets[clusterCount] <name="Cluster Offsets", optimize=true>;
+    // The rest of the lump is compressed bitfield data; size = lump.Length - 4 - 8*clusterCount
+    local uint headerSize = 4 + 8 * clusterCount;
+    local uint dataSize   = header.Lumps[LUMP_VISIBILITY].Length - headerSize;
+    if (dataSize > 0) byte visData[dataSize] <name="Vis Bitfields", comment="RLE-compressed PVS/PHS bitfields for all clusters">;
+} BSP38_VISLUMP <name="Visibility Lump">;
+
+//-------------------------------------------------------------------------------
+// Area (LUMP 17) and AreaPortal (LUMP 18)
+// Q2 introduced areas to speed up portal-based visibility between large regions.
+// Each area has a range of portal entries in the area portals lump.
+//-------------------------------------------------------------------------------
+
+typedef struct {
+    uint numAreaPortals  <name="Portal Count">;
+    uint firstAreaPortal <name="First Portal", comment="Index into areaportals lump">;
+} BSP38_AREA;
+
+typedef struct {
+    uint portalNum  <name="Portal Number", comment="Matches areaportal entity's 'style' key">;
+    uint otherArea  <name="Other Area",    comment="Index of the area on the other side of this portal">;
+} BSP38_AREAPORTAL;
+
+//-------------------------------------------------------------------------------
+// Main Parse
+//-------------------------------------------------------------------------------
+struct {
+    BSP38_HEADER header <name="Header">;
+
+    // Validate magic and version
+    if (header.Magic   != "IBSP") Warning("WARNING: Magic is not IBSP. This may not be a valid BSP map file!");
+    if (header.Version != 38)     Warning("WARNING: Version is %u; Expected 38 for BSP38 (Quake 2)!", header.Version);
+
+    // --- Lump 0: Entities ---
+    if (header.Lumps[0].Length > 0) {
+        FSeek(header.Lumps[0].Offset);
+        string entityData <name="Entity Data", comment="Null-terminated plain-text entity definitions">;
+    }
+
+    // --- Lump 1: Planes ---
+    if (header.Lumps[1].Length > 0) {
+        FSeek(header.Lumps[1].Offset);
+        local int planeCount = header.Lumps[1].Length / 20;
+        BSP38_PLANE planes[planeCount] <name="Planes", optimize=true>;
+    }
+
+    // --- Lump 2: Vertices ---
+    if (header.Lumps[2].Length > 0) {
+        FSeek(header.Lumps[2].Offset);
+        local int vertexCount = header.Lumps[2].Length / 12;
+        VEC3F vertices[vertexCount] <name="Vertices", optimize=true>;
+    }
+
+    // --- Lump 3: Visibility ---
+    if (header.Lumps[3].Length > 0) {
+        FSeek(header.Lumps[3].Offset);
+        BSP38_VISLUMP visLump <name="Visibility">;
+    }
+
+    // --- Lump 4: Nodes ---
+    if (header.Lumps[4].Length > 0) {
+        FSeek(header.Lumps[4].Offset);
+        local int nodeCount = header.Lumps[4].Length / 28;
+        BSP38_NODE nodes[nodeCount] <name="Nodes", optimize=true>;
+    }
+
+    // --- Lump 5: TexInfo ---
+    if (header.Lumps[5].Length > 0) {
+        FSeek(header.Lumps[5].Offset);
+        local int texInfoCount = header.Lumps[5].Length / 76;
+        BSP38_TEXINFO texInfos[texInfoCount] <name="TexInfos", optimize=true>;
+    }
+
+    // --- Lump 6: Faces ---
+    if (header.Lumps[6].Length > 0) {
+        FSeek(header.Lumps[6].Offset);
+        local int faceCount = header.Lumps[6].Length / 20;
+        BSP38_FACE faces[faceCount] <name="Faces", optimize=true>;
+    }
+
+    // --- Lump 7: Lightmaps ---
+    // 24-bit RGB, no struct boundaries — raw byte array.
+    if (header.Lumps[7].Length > 0) {
+        FSeek(header.Lumps[7].Offset);
+        byte lightData[header.Lumps[7].Length] <name="Lightmap Data", comment="RGB 3-byte/luxel lightmaps packed consecutively">;
+    }
+
+    // --- Lump 8: Leaves ---
+    if (header.Lumps[8].Length > 0) {
+        FSeek(header.Lumps[8].Offset);
+        local int leafCount = header.Lumps[8].Length / 28;
+        BSP38_LEAF leaves[leafCount] <name="Leaves", optimize=true>;
+    }
+
+    // --- Lump 9: Leaf Faces ---
+    if (header.Lumps[9].Length > 0) {
+        FSeek(header.Lumps[9].Offset);
+        local int leafFaceCount = header.Lumps[9].Length / 2;
+        ushort leafFaces[leafFaceCount] <name="Leaf Faces", optimize=true>;
+    }
+
+    // --- Lump 10: Leaf Brushes ---
+    if (header.Lumps[10].Length > 0) {
+        FSeek(header.Lumps[10].Offset);
+        local int leafBrushCount = header.Lumps[10].Length / 2;
+        ushort leafBrushes[leafBrushCount] <name="Leaf Brushes", optimize=true>;
+    }
+
+    // --- Lump 11: Edges ---
+    if (header.Lumps[11].Length > 0) {
+        FSeek(header.Lumps[11].Offset);
+        local int edgeCount = header.Lumps[11].Length / 4;
+        BSP38_EDGE edges[edgeCount] <name="Edges", optimize=true>;
+    }
+
+    // --- Lump 12: SurfEdges ---
+    if (header.Lumps[12].Length > 0) {
+        FSeek(header.Lumps[12].Offset);
+        local int surfEdgeCount = header.Lumps[12].Length / 4;
+        int surfEdges[surfEdgeCount] <name="Surf Edges", optimize=true, comment="Signed: positive=forward, negative=reversed winding">;
+    }
+
+    // --- Lump 13: Models ---
+    if (header.Lumps[13].Length > 0) {
+        FSeek(header.Lumps[13].Offset);
+        local int modelCount = header.Lumps[13].Length / 48;
+        BSP38_MODEL models[modelCount] <name="Models", optimize=true>;
+    }
+
+    // --- Lump 14: Brushes ---
+    if (header.Lumps[14].Length > 0) {
+        FSeek(header.Lumps[14].Offset);
+        local int brushCount = header.Lumps[14].Length / 12;
+        BSP38_BRUSH brushes[brushCount] <name="Brushes", optimize=true>;
+    }
+
+    // --- Lump 15: BrushSides ---
+    if (header.Lumps[15].Length > 0) {
+        FSeek(header.Lumps[15].Offset);
+        local int brushSideCount = header.Lumps[15].Length / 4;
+        BSP38_BRUSHSIDE brushSides[brushSideCount] <name="Brush Sides", optimize=true>;
+    }
+
+    // --- Lump 16: Pop (always empty in practice) ---
+    // This lump appears in the QBSP source but was never used in shipping maps.
+
+    // --- Lump 17: Areas ---
+    if (header.Lumps[17].Length > 0) {
+        FSeek(header.Lumps[17].Offset);
+        local int areaCount = header.Lumps[17].Length / 8;
+        BSP38_AREA areas[areaCount] <name="Areas", optimize=true>;
+    }
+
+    // --- Lump 18: Area Portals ---
+    if (header.Lumps[18].Length > 0) {
+        FSeek(header.Lumps[18].Offset);
+        local int areaPortalCount = header.Lumps[18].Length / 8;
+        BSP38_AREAPORTAL areaPortals[areaPortalCount] <name="Area Portals", optimize=true>;
+    }
+} BSP_38 <name="id Software id Tech 2 .BSP Version 38 Map">;
+
+//-------------------------------------------------------------------------------

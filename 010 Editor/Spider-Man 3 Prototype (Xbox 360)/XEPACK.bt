@@ -1,0 +1,123 @@
+//-------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: XEPACK.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering the Spider-Man 3 Xbox 360 prototype's archives
+//  Category: Archives
+// File Mask: *.XEPACK
+//  ID Bytes: 00 00 00 0F 00 00 09 F3 00 00 09 6D
+//   History: 
+//-------------------------------------------------------------------------------
+
+// The packs are serialised memory images from an MSVC debug build so 0xCD and 0xA1 are uninitialized fill
+// And the stray pointer fields still hold the build machine's original heap addresses
+// They aren't file offsets and nothing here depends on them. Every offset used below is a genuine stored offset.
+// An object's payload lives at (Header.dataBase + record.fileOffset)
+
+BigEndian();
+
+const uint XEPACK_SIG0 <hidden=true> = 0x0000000F;
+const uint HASH_TABLE_OFFSET <hidden=true> = 0x328; // Fixed in every pack seen
+
+local int64 g_DataBaseOffset <hidden=true> = 0;
+
+typedef enum <ubyte> {
+    OBJ_TEXTURE   = 1, // Standard DDS file
+    OBJ_MESH      = 2, // Skeletal / Static
+    OBJ_MODEL     = 3, // Size 0; Offset points inside a mesh data's mesh section
+    OBJ_UNKNOWN   = 4, // Not found
+    OBJ_ANIMATION = 5, 
+    OBJ_ANIMNAME  = 6, // Size 0; The Hash + Name record for a matching animation
+    OBJ_ANIMSET   = 7, 
+    OBJ_ENTITY    = 8  // Actor / Item Definition (ch_X, v_X, itm_X)
+} XEPACK_OBJECT_TYPE;
+
+typedef enum <uint> {
+    PACK_ASSET  = 0,
+    PACK_SCRIPT = 4
+} XEPACK_KIND;
+
+typedef struct {
+    uint Version               <comment="Always 0x0F">;
+    uint Signature1            <name="Signature 1",              comment="Always 0x09F3", format=hex>;
+    uint Signature2            <name="Signature 2",              comment="Always 0x096D", format=hex>;
+    uint Signature3            <name="Signature 3",              comment="Always 0x0320", format=hex>;
+    uint Signature4            <name="Signature 4",              comment="Always 0x013C", format=hex>;
+    XEPACK_KIND packKind       <name="Package Kind",             comment="0: Asset Pack | 4: Script/Parameter Pack">;
+    uint fileTableAnchorOffset <name="File Table Anchor Offset", comment="Always 0x30; The offset of fileTableAnchor below", format=hex>;
+    uint dataBase              <name="Data Base",                comment="File data offsets are relative to this", format=hex>;
+    FSkip(16); // Reserved
+    uint fileTableAnchor       <name="File Table Anchor",        comment="Points into the name table; Equals the last record in most packs but can be different in some", format=hex>;
+    FSkip(12); // Uninitialized Memory
+} XEPACK_HEADER;
+
+typedef struct {
+    uint   runtimePointer_A  <name="Runtime Pointer A",    comment="Dead build machine address", format=hex>;
+    ushort referenceCount    <name="Reference Count">;
+    ushort uninitialized_A   <name="Uninitialized Memory", comment="0xA1A1", format=hex>;
+    uint   runtimePointer_B  <name="Runtime Pointer B",    comment="Dead build machine address", format=hex>;
+    ushort referenceCapacity <name="Reference Capacity",   comment="Rounded up to a multiple of 8">;
+    ushort uninitialized_B   <name="Uninitialized Memory", comment="0xA1A1", format=hex>;
+} XEPACK_ARRAY_REFERENCE <read=Str("Count %u | Capacity %u", this.referenceCount, this.referenceCapacity)>;
+
+// Parallel index keyed by a different hash namespace than the name table.
+typedef struct {
+    uint fileHash   <name="File Hash",   format=hex>;
+    uint fileType   <name="File Type",   format=hex>;
+    uint fileOffset <name="File Offset", comment="Relative to dataBase", format=hex>;
+    uint fileSize   <name="File Size">;
+} XEPACK_HASH_RECORD <read=Str("0x%X | Type: %u | %u bytes", this.fileHash, this.fileType, this.fileSize)>;
+
+typedef struct {
+    uint  fileHash        <name="File Name Hash", comment="ROTL5-XOR hash of the name", format=hex>;
+    char  fileName[28]    <name="File Name">;
+    uint  fileSizeAndType <name="Size and Type", comment="Size = Value >> 8 | Type = Value & 0xFF", format=hex>;
+    uint  fileOffset      <name="File Offset",   comment="Relative to dataBase", format=hex>;
+
+    local uint fileObjectSize <hidden=true> = fileSizeAndType >> 8;
+    local XEPACK_OBJECT_TYPE fileObjectType <hidden=true> = (XEPACK_OBJECT_TYPE)(fileSizeAndType & 0xFF);
+
+    if (fileObjectSize > 0) {
+        local int64 currentPosition <hidden=true> = FTell();
+        FSeek(g_DataBaseOffset + fileOffset);
+        ubyte fileData[fileObjectSize] <name="File Data">;
+        FSeek(currentPosition);
+    }
+} XEPACK_ENTRY <read=Str("%s (0x%X) | %u bytes | %s", this.fileName, this.fileHash, this.fileSizeAndType >> 8, EnumToString(fileObjectType))>;
+
+// The engine's name hash. Verified against 14 known name/hash pairs.
+// Note the TOC's own file IDs aren't produced by this.
+uint NameHash(string s) {
+    local uint h = 0;
+    local int  i;
+    for (i = 0; i < Strlen(s); i++) h = ((h << 5) | (h >> 27)) ^ (uint)s[i];
+    return h;
+}
+
+//-------------------------------------------------------------------------------
+
+struct {
+    XEPACK_HEADER Header;
+    g_DataBaseOffset = Header.dataBase;
+
+    XEPACK_ARRAY_REFERENCE arrayReference[10] <name="Array References", optimize=false>;
+
+    // arrayReference[1] sizes the hash table.
+    // arrayReference[2 -> 9] are the per-type object lists so the name table holds the sum of those counts and arrayReference[i] describes object type (i - 1).
+    local uint hashCount <hidden=true> = arrayReference[1].referenceCount;
+    local uint nameCount <hidden=true> = arrayReference[2].referenceCount + arrayReference[3].referenceCount +
+                                         arrayReference[4].referenceCount + arrayReference[5].referenceCount +
+                                         arrayReference[6].referenceCount + arrayReference[7].referenceCount +
+                                         arrayReference[8].referenceCount + arrayReference[9].referenceCount;
+
+    if (FTell() < HASH_TABLE_OFFSET) ubyte Unknown[HASH_TABLE_OFFSET - FTell()];
+
+    if (hashCount > 0)               XEPACK_HASH_RECORD hashTable[hashCount] <name="Hash Table", optimize=false>;
+    if (nameCount > 0)               XEPACK_ENTRY       fileTable[nameCount] <name="File Table", optimize=false>;
+
+    if (FTell() < Header.dataBase) ubyte Padding[Header.dataBase - FTell()];
+} XEPACK <name="Spider-Man 3 Xbox 360 Prototype .XEPACK Archive">;
+
+//-------------------------------------------------------------------------------

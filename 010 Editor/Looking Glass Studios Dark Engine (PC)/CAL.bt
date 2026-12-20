@@ -1,0 +1,64 @@
+//--------------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: CAL.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Looking Glass Studios' Dark Engine creature skeleton format
+//  Category: Armatures / Skeletons
+// File Mask: *.cal
+//  ID Bytes: 01 00 00 00
+//   History:
+//--------------------------------------------------------------------------------------------
+
+// The rest pose of an AI mesh: mesh\<name>.cal beside mesh\<name>.bin.
+// Torsos are rigid groups of joints; Limbs are chains of segments hanging off a torso joint.
+
+// Rest positions: A root torso's joint sits at the origin, It's fixed joints at joint + point.
+// A child torso's joint is one of its parent's fixed joints and each limb segment ends at the previous joint + direction * length starting from the attach joint (The limb's segment joints are the joints after the attach joint).
+// Rebuilt this way the joints match the remaster's own joint table (PMNM)
+// Humanoids have 2 or 3 torsos and 5 limbs; For example the burrick has 3 torsos and joint 20 is its tail.
+
+// Conventions: Z-Up, Joint positions in mesh units.
+
+LittleEndian();
+#include "../Common.bt"
+
+//------------------------------------------------------------------------------------
+
+typedef struct {
+    uint Version    <comment="1">;
+    uint torsoCount <name="Torso Count">;
+    uint limbCount  <name="Limb Count">;
+} CAL_HEADER <read=Str("CAL v%u | %u Torsos | %u Limbs", this.Version, this.torsoCount, this.limbCount)>;
+
+typedef struct {
+    int   Joint;
+    int   parentTorso     <name="Parent Torso", comment="-1 root">;
+    int   fixedCount      <name="Fixed Joint Count">;
+    int   fixedJoints[16] <name="Fixed Joints", comment="The first Fixed Joint Count are used">;
+    VEC3F fixedPoints[16] <name="Fixed Points", comment="Offsets from the torso's joint">;
+} CAL_TORSO <read=Str("Joint %d | Parent %d | %d Fixed", this.Joint, this.parentTorso, this.fixedCount)>;
+
+typedef struct {
+    int   Torso;
+    int   Bend                  <comment="Unused (Uninitialized in the files)">;
+    int   segmentCount          <name="Segment Count">;
+    short attachJoint           <name="Attach Joint", comment="A fixed joint of the torso">;
+    short segmentJoints[16]     <name="Segment Joints">;
+    VEC3F segmentDirections[16] <name="Segment Directions">;
+    float segmentLengths[16]    <name="Segment Lengths">;
+} CAL_LIMB <read=Str("Torso %d | Attach %d | %d Segments", this.Torso, this.attachJoint, this.segmentCount)>;
+
+//------------------------------------------------------------------------------------
+
+struct {
+    CAL_HEADER Header;
+    struct {
+        if (Header.torsoCount > 0) CAL_TORSO Torsos[Header.torsoCount];
+        if (Header.limbCount  > 0) CAL_LIMB  Limbs[Header.limbCount];
+    } Skeleton;
+    float Scale;
+} CAL <name="Looking Glass Studios Dark Engine .CAL Creature Skeleton">;
+
+//------------------------------------------------------------------------------------

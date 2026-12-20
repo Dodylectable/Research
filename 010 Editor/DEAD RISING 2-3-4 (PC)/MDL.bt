@@ -9,24 +9,6 @@
 // File Mask: *.mdl | *.big
 //  ID Bytes: 06 05 04 03 | 03 04 05 06
 //   History:
-//     5.0 - Dead Rising 2 stuff fully reversed + Dead Rising 3/4 per-submesh geometry views.
-//           * FileEntry is now base-parameterized and reused for nested archives (NestedEntry retired).
-//           * Nested archives are labelled with their real name (persistent.big / valuesets.big).
-//           * DR2 D3DVertexDesc identified as a D3D9 D3DVERTEXELEMENT9[i] array (8 bytes long records, DECL_END
-//             terminated) instead of DR3/DR4's 28 bytes D3D11_INPUT_ELEMENT_DESC. Drives everything else.
-//           * DR2 VBHeader / IBHeader identified as 52 bytes NAMED records (name[36] + sentinel + count +
-//             stride/format + reserved). The stride table is what makes multi-slot meshes decodable.
-//           * DR2 _ANIMLIB_SKELETON_ solved: 8 bytes header (uint version, ushort boneCount, ushort nameFlag),
-//             not the 16 byte DR3-ish header. Optional bone-name trailer.
-//           * DR2 CommandBuffer opcode grammar: 0x30 -> texture hash follows, 0x35 / 0x39 -> shader
-//             hash follows, 0x08 -> 7-word draw block. Validated on 59/59 command buffers.
-//           * DR2 rigid meshes (cars / props) are MULTI-SLOT: {12, 8, 44} + optional {12, 12} damage
-//             streams. Vertex decode is now stride-driven, no longer hardcoded to the skinned 56.
-//           * DR2 desc is 72 bytes with an 8-word lead (the generic (size-44)/4 rule mis-sizes it).
-//           * DR3/DR4 Submesh gains a Geometry view that slices the combined buffers.
-//     4.0 - Base DR2 support.
-//     3.0 - Dual game support for DR3/4 using if statements on locals.
-//     2.0 - Full DR4 parsing (D3D11_INPUT_ELEMENT_DESC, TRS bones, etc.).
 //-----------------------------------------------------------------------------------------------
 
 // Game differences (All automatically handled by code):
@@ -50,8 +32,7 @@
 //   bounding box, Havok collision, locators) lives in a NESTED persistent.big sub-archive, which is the
 //   exact same container format with base-relative offsets. That is why none of it appears up top.
 //
-//   [Unmapped] Havok collision (COL_*Shape ConvexHull / hkCollisionShapeMesh / hkpMoppCode / WeldingInfo)
-//              inside DR2's persistent.big is left to the entry table; decoding it is its own project.
+//   Not Reversed: Havok collision (COL_*Shape ConvexHull / hkCollisionShapeMesh / hkpMoppCode / WeldingInfo) inside DR2's persistent.big.
 
 // Byte Order: On disk the magic reads 06 05 04 03 on little endian (PC) builds and 03 04 05 06 on big endian (X360) builds, Detect the first byte instead of all of it.
 if (ReadUByte(0) == 0x03) BigEndian(); else LittleEndian();

@@ -1,0 +1,246 @@
+//------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: LGMM.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Looking Glass Studios' Dark Engine AI mesh format
+//  Category: Models
+// File Mask: *.bin
+//  ID Bytes: 4C 47 4D 4D
+//   History:
+//------------------------------------------------------------------------------------
+
+// The creatures and Garrett's viewmodel arms of Thief: The Dark Project / Gold, Thief II: The Metal Age and System Shock 2 (Including the remasters)
+// mesh\*.bin (mesh.crf, thief.kpf, the remaster's extracted\mesh\).
+// The skeleton is the .cal of the same name.
+
+// The originals have no skin weights: The mesh is cut into segments, One per joint that moves rigidly plus "stretchy" segments (The bands between limbs) whose vertices blend between a joint and its parent by a per-vertex float weight.
+// Vertex positions are relative to their segment's joint; The rest pose has no joint rotations so mesh space = joint rest position + vertex.
+
+// The remaster keeps the original data and appends a skinned copy of the mesh (The PMNM block): Its marker "MZZM" sits at +68 with the block's offset after it, The original games read a 0 there and never see the block basically.
+
+// Conventions:
+//   Z-Up, Units aren't recorded.
+//   Winding: Original polygons wind with their stored plane normal
+//   PMNM Triangles: Wind counter-clockwise about the vertex normals (197077 against 164).
+//   PMNM Weights: Four bytes that sum to 255.
+//   Text: Names are ASCII in fixed char arrays.
+
+LittleEndian();
+#include "../Common.bt"
+#include "Shared.bt"
+local int i <hidden=true>;
+
+//------------------------------------------------------------------------------------
+
+typedef enum <ubyte> {
+    MATERIAL_TEXTURE = 0,
+    MATERIAL_COLOR   = 1
+} LGMM_MATERIAL_TYPE;
+
+//------------------------------------------------------------------------------------
+
+typedef struct {
+    char   Magic[4];
+    uint   Version               <comment="1 or 2 (v2 materials are 56 bytes)">;
+    float  Radius;
+    uint   Flags                 <format=hex>;
+    uint   appData               <name="App Data", format=hex>;
+    ubyte  Layout;
+    ubyte  segmentCount          <name="Segment Count">;
+    ubyte  materialCount         <name="Material Count">;
+    ubyte  materialSegmentCount  <name="Material Segment Count">;
+    ushort polygonCount          <name="Polygon Count">;
+    ushort vertexCount           <name="Vertex Count">;
+    ushort weightCount           <name="Weight Count">;
+    FSkip(2); // Padding
+    uint   mapOffset             <name="Map Offset">;
+    uint   segmentOffset         <name="Segment Offset">;
+    uint   materialOffset        <name="Material Offset">;
+    uint   materialSegmentOffset <name="Material Segment Offset">;
+    uint   polygonOffset         <name="Polygon Offset">;
+    uint   normalOffset          <name="Plane Normal Offset">;
+    uint   positionOffset        <name="Vertex Position Offset">;
+    uint   UVNormalOffset        <name="Vertex UV + Normal Offset">;
+    uint   weightOffset          <name="Weight Offset">;
+} LGMM_HEADER <read=Str("LGMM v%u | %u Polygons | %u Vertices | %u Segments", this.Version, this.polygonCount, this.vertexCount, this.segmentCount)>;
+
+typedef struct {
+    FSkip(4); // Unused
+    ubyte  Joint;
+    ubyte  materialSegmentCount <name="Material Segment Count">;
+    ubyte  mapStart             <name="Map Start", comment="Its material segments' indices sit in the map from here">;
+    ubyte  Flags                <comment="Bit 0: Stretchy", format=hex>;
+    ubyte  Runtime[12];
+} LGMM_SEGMENT <read=Str("Joint %u%s", this.Joint, (this.Flags & 1) ? " (Stretchy)" : "")>;
+
+typedef struct (uint Version) {
+    char   Name[16]            <comment="Texture file in mesh\txt16 or mesh\txt">;
+    if (Version >= 2) {
+        uint  Caps             <format=hex>;
+        float Alpha;
+        float selfIllumination <name="Self Illumination">;
+        uint  forRent          <name="For Rent">;
+    }
+    uint   textureHandle       <name="Texture Handle", comment="Filled at runtime">;
+    uint   UVScaleOrPalette    <name="UV Scale / Palette Index", format=hex>;
+    LGMM_MATERIAL_TYPE materialType <name="Material Type">;
+    FSkip(3); // Padding
+    ushort polygonCount        <name="Polygon Count">;
+    ushort polygonStart        <name="Polygon Start">;
+    ushort vertexCount         <name="Vertex Count">;
+    ushort vertexStart         <name="Vertex Start">;
+    ushort weightStart         <name="Weight Start">;
+    FSkip(2); // Padding
+} LGMM_MATERIAL <read=Name>;
+
+typedef struct {
+    ushort polygonCount <name="Polygon Count">;
+    ushort polygonStart <name="Polygon Start">;
+    ushort vertexCount  <name="Vertex Count">;
+    ushort vertexStart  <name="Vertex Start">;
+    ushort weightStart  <name="Weight Start", comment="Meaningless for rigid segments">;
+    FSkip(2); // Padding
+    ushort Material;
+    ushort Segment;
+} LGMM_MATERIAL_SEGMENT <read=Str("Segment %u | Material %u | %u Vertices", this.Segment, this.Material, this.vertexCount)>;
+
+typedef struct {
+    VEC3US Positions;
+    ushort Material;
+    float  planeDistance <name="Plane Distance">;
+    ushort planeNormal   <name="Plane Normal">;
+    FSkip(2); // Padding
+} LGMM_POLYGON <read=Str("(%u, %u, %u) | Material %u", this.Positions.X, this.Positions.Y, this.Positions.Z, this.Material)>;
+
+typedef struct {
+    VEC2F UV;
+    DARK_NORMAL Normal;
+} LGMM_VERTEX_UV_NORMAL <read=Str("UV (%f, %f) | Normal %s", this.UV.X, this.UV.Y, ReadDarkNormal(this.Normal))>;
+
+//------------------------------------------------------------------------------------
+// REMASTER SKINNED MESH (PMNM, offsets from the block's start)
+//------------------------------------------------------------------------------------
+
+typedef struct {
+    char   Name[16]    <comment="Not terminated when it's 16 characters long">;
+    ubyte  Unknown[32] <format=hex>;
+    uint   indexStart  <name="Index Start">;
+    uint   indexCount  <name="Index Count">;
+} PMNM_MATERIAL <read=Str("%s | %u Triangles", this.Name, this.indexCount / 3)>;
+
+typedef struct {
+    VEC3F   Position <comment="Mesh space">;
+    VEC2F   UV;
+    VEC3F   Normal;
+    VEC4UB  Joints;
+    VEC4UBN Weights;
+} PMNM_VERTEX;
+
+typedef struct { char morphName[16] <name="Morph Name">; } PMNM_MORPH_NAME <read=Str("%s", this.morphName)>;
+
+typedef struct {
+    VEC3F Delta <name="Position Delta">;
+    ubyte Unknown[20] <format=hex>;
+} PMNM_MORPH_DELTA;
+
+typedef struct (uint Count) { PMNM_MORPH_DELTA Deltas[Count]; } PMNM_MORPH;
+
+typedef struct {
+    local int64 Base <hidden=true> = FTell();
+    struct {
+        char   Magic[4]         <comment="PMNM, The game's reader also knows NMNM and OMNM but those aren't seen in the files)">;
+        uint   Unknown          <format=hex>;
+        uint   materialCount    <name="Material Count">;
+        uint   jointCount       <name="Joint Count">;
+        uint   vertexCount      <name="Vertex Count">;
+        uint   indexCount       <name="Index Count">;
+        uint   morphVertexCount <name="Morph Vertex Count">;
+        uint   morphCount       <name="Morph Count">;
+        uint   materialOffset   <name="Material Offset">;
+        uint   jointOffset      <name="Joint Offset">;
+        uint   vertexOffset     <name="Vertex Offset">;
+        uint   morphNameOffset  <name="Morph Name Offset">;
+        uint   morphOffset      <name="Morph Delta Offset">;
+        uint   indexOffset      <name="Index Offset">;
+        uint   morphMapOffset   <name="Morph Map Offset">;
+    } Header;
+
+    if (Header.Magic == "PMNM") {
+        FSeek(Base + Header.materialOffset);
+        if (Header.materialCount > 0) PMNM_MATERIAL Materials[Header.materialCount];
+
+        FSeek(Base + Header.jointOffset);
+        if (Header.jointCount > 0) VEC3F Skeleton[Header.jointCount] <comment="Rest positions in mesh space, by joint ID">;
+
+        struct {
+            FSeek(Base + Header.vertexOffset);
+            if (Header.vertexCount > 0) PMNM_VERTEX Vertices[Header.vertexCount];
+
+            FSeek(Base + Header.indexOffset);
+            if (Header.indexCount >= 3) VEC3US Triangles[Header.indexCount / 3];
+        } GeometryData;
+
+        struct {
+            FSeek(Base + Header.morphNameOffset);
+            if (Header.morphCount > 0) PMNM_MORPH_NAME morphNames[Header.morphCount]  <name="Morph Names">;
+
+            FSeek(Base + Header.morphMapOffset);
+            if (Header.morphVertexCount > 0) ushort morphMap[Header.morphVertexCount] <name="Morph Map", comment="The vertex of each morph vertex">;
+        } MorphData;
+
+        FSeek(Base + Header.morphOffset);
+        local uint m <hidden=true>;
+        if (Header.morphVertexCount > 0) for (m = 0; m < Header.morphCount; m++) PMNM_MORPH Morphs(Header.morphVertexCount) <name="Morph Deltas">;
+    }
+} PMNM <read=Str("%s | %u Vertices | %u Triangles | %u Joints | %u Morphs", this.Header.Magic, this.Header.vertexCount, this.Header.indexCount / 3, this.Header.jointCount, this.Header.morphCount)>;
+
+//------------------------------------------------------------------------------------
+
+struct {
+    LGMM_HEADER Header;
+    if (ReadUInt(FTell()) == 0x4D5A5A4D) {
+        char Marker[4]  <name="Remaster Marker", comment="MZZM">;
+        uint PMNMOffset <name="Remastered Mesh Offset", format=hex>;
+        uint Zero;
+    } else uint Zero;
+
+    FSeek(Header.mapOffset);
+    if (Header.segmentOffset > Header.mapOffset) ubyte Map[Header.segmentOffset - Header.mapOffset] <comment="Material segment indices the segments point into">;
+
+    FSeek(Header.segmentOffset);
+    if (Header.segmentCount > 0) LGMM_SEGMENT Segments[Header.segmentCount] <optimize=false>;
+
+    struct {
+        FSeek(Header.materialOffset);
+        for (i = 0; i < Header.materialCount; i++) LGMM_MATERIAL Materials(Header.Version);
+
+        FSeek(Header.materialSegmentOffset);
+        if (Header.materialSegmentCount > 0) LGMM_MATERIAL_SEGMENT materialSegments[Header.materialSegmentCount] <name="Material Segments", optimize=false>;
+    } MaterialData;
+
+    struct {
+        FSeek(Header.polygonOffset);
+        if (Header.polygonCount > 0) LGMM_POLYGON Polygons[Header.polygonCount] <optimize=false>;
+
+        FSeek(Header.normalOffset);
+        if (Header.positionOffset > Header.normalOffset) VEC3F planeNormals[(Header.positionOffset - Header.normalOffset) / 12] <name="Plane Normals">;
+
+        FSeek(Header.positionOffset);
+        if (Header.vertexCount > 0) VEC3F Positions[Header.vertexCount] <name="Vertex Positions", comment="Relative to the vertex's joint">;
+
+        FSeek(Header.UVNormalOffset);
+        if (Header.vertexCount > 0) LGMM_VERTEX_UV_NORMAL UVNormals[Header.vertexCount] <name="Vertex UVs + Normals">;
+
+        FSeek(Header.weightOffset);
+        if (Header.weightCount > 0) float Weights[Header.weightCount] <name="Stretchy Weights", comment="Weight of the segment's joint; the rest goes to its parent (How the game blends is untraced)">;
+    } GeometryData;
+
+    if (exists(PMNMOffset) && PMNMOffset && PMNMOffset < FileSize()) {
+        FSeek(PMNMOffset);
+        PMNM Skinned <name="Remastered Skinned Mesh">;
+    }
+} LGMM <name="Looking Glass Studios Dark Engine .BIN AI Mesh">;
+
+//------------------------------------------------------------------------------------

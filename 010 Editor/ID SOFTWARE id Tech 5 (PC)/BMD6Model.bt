@@ -23,21 +23,21 @@ typedef struct {
 
 typedef struct {
     LittleEndian();
-    String morphTargetName <name="Morph Target Name", comment="Also encodes pose weights">;
+    PString32 morphTargetName <name="Morph Target Name", comment="Also encodes pose weights">;
     BigEndian();
     byte   deltaXYZ[parentof(this).vertexCount * 3] <name="XYZ Deltas (bias-128)", comment="3 signed bytes per vertex. Delta = byte - 128. 0x80 = No movement.">;
     float  Footer <name="Block Footer", comment="Always 1.0 (0x3F800000 BE). Acts as a block-end sentinel.">;
-} MD6_MORPH <read=Str("%s", this.morphTargetName.ActualString)>;
+} MD6_MORPH <read=Str("%s", this.morphTargetName.actualString)>;
 
 typedef struct {
     LittleEndian();
-    String materialPath      <name="Material Path">;
+    PString32 materialPath      <name="Material Path">;
     BigEndian();
     uint   materialHash      <name="Material Hash", format=hex>;
     uint   materialMeshIndex <name="Material Mesh Index">;
     uint   vertexStart       <name="Vertex Start">;
     uint   vertexEnd         <name="Vertex End">;
-} MD6_MATERIAL <read=Str("%s | Vertex Start: %u | Vertex End: %u", this.materialPath.ActualString, this.vertexStart, this.vertexEnd)>;
+} MD6_MATERIAL <read=Str("%s | Vertex Start: %u | Vertex End: %u", this.materialPath.actualString, this.vertexStart, this.vertexEnd)>;
 
 //---------------------------------------------------------------------------------------------
 
@@ -46,7 +46,7 @@ typedef struct {
     char   Magic[4];
     uint   modelHash               <name="Model Hash",    format=hex>;
     uint   skeletonHash            <name="Skeleton Hash", format=hex>;
-    String skeletonPath            <name="Skeleton Path">;
+    PString32 skeletonPath            <name="Skeleton Path">;
     BigEndian();
     VEC3F  expansionBoundingBoxMin <name="Expansion Bounding Box Minimum">;
     VEC3F  expansionBoundingBoxMax <name="Expansion Bounding Box Maximum">;
@@ -58,12 +58,12 @@ typedef struct {
     VEC3F  defaultBoundingBoxMin   <name="Default Bounding Box Minimum">;
     VEC3F  defaultBoundingBoxMax   <name="Default Bounding Box Maximum">;
     uint   meshCount               <name="Mesh Count">;
-} MD6_HEADER <read=Str("Skeleton Path: %s | %u Meshes", this.skeletonPath.ActualString, this.meshCount)>;
+} MD6_HEADER <read=Str("Skeleton Path: %s | %u Meshes", this.skeletonPath.actualString, this.meshCount)>;
 
 typedef struct {
     LittleEndian();
-    String meshName     <name="Mesh Name">;
-    String materialPath <name="Material Path">;
+    PString32 meshName     <name="Mesh Name">;
+    PString32 materialPath <name="Material Path">;
     BigEndian();
     byte   subMeshFlag  <name="Submesh Flag", comment="allowSkinRemapping">;
     uint   UVCount      <name="UV Set Count">;
@@ -91,7 +91,7 @@ typedef struct {
         ubyte morphUVFooterFlag <name="Morph UV Footer Flag", comment="Always 0">;
         uint  morphUVFooterPad  <name="Morph UV Footer Pad",  comment="Always 0">;
     }
-} MD6_MESH <read=Str("%s | %u Vertices | %u Faces", this.meshName.ActualString, this.vertexCount, this.faceCount)>;
+} MD6_MESH <read=Str("%s | %u Vertices | %u Faces", this.meshName.actualString, this.vertexCount, this.faceCount)>;
 
 //---------------------------------------------------------------------------------------------
 

@@ -1,0 +1,90 @@
+//------------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: EVX.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Tomb Raider: Angel of Darkness (Remastered)'s level event groups and object templates
+//  Category: Levels
+// File Mask: *.EVX
+//  ID Bytes: 08 00 00 00
+//   History:
+//------------------------------------------------------------------------------------------
+
+// <LEVEL>.EVX is an entry of DATA\MAPS\<LEVEL>.GMX (see GMX.bt), loaded by mapLoadGMX right after the rooms (RMX.bt).
+
+// EVENT GROUPS are named lists of messages that nodes (objects, triggers, ...) fire. Offsets are relative to the FILE.
+// A message is sent to the node whose hash is NodeHash; with the top bit of Message set it goes to the node that fired the group
+// instead (NodeHash is then 0). Messages 41 and 42 pause the group: the rest is resumed later from where it stopped.
+// Message ids aren't named in the PDB (pmapMsgHandler is indexed by the TARGET's node type, then switches on the id).
+
+// OBJECT TEMPLATES: an object node's TemplateKey (RMX.bt OBJNODE) indexes this array (true for all 2444 object nodes shipped).
+// AnimFileName names an animated object: <AnimFileName>.CHR (model + skeleton) and <AnimFileName>.CAL (animations), both in the
+// same GMX (doors, levers, ...). "__NULL__" = a static object, drawn from its mesh group (ZONE.bt).
+
+// The bytes after the last template are leftover exporter memory up to the GMX's 2048-byte sector (Identical text in unrelated levels).
+
+LittleEndian();
+#include "../Common.bt"
+
+//------------------------------------------------------------------------------------------
+
+typedef struct {
+    uint Message   <format=hex, comment="Top bit: Sent to the node firing the group">;
+    uint nodeHash  <name="Node Hash", format=hex, comment="Target node (name hash); 0 with the top bit of Message set">;
+    uint Parameter <name="Parameter">;
+} EVENT_MESSAGE <read=Str("%s %u -> 0x%08X | %u", (this.Message & 0x80000000) ? "Self" : "Node", this.Message & 0x7FFFFFFF, this.nodeHash, this.Parameter)>;
+
+typedef struct {
+    uint          messageCount <name="Message Count">;
+    EVENT_MESSAGE Messages[messageCount];
+} EVENT_GROUP <read=Str("%u Messages", this.messageCount)>;
+
+typedef struct {
+    int  Offset             <name="Offset", comment="From the file start">;
+    uint eventGroupNameHash <name="Name Hash", format=hex>;
+
+    local uint After <hidden=true> = FTell();
+    FSeek(Offset);
+    EVENT_GROUP Group;
+    FSeek(After);
+} EVENT_GROUP_HEADER <read=Str("0x%08X | %u Messages", this.eventGroupNameHash, this.Group.messageCount)>;
+
+typedef struct {
+    int  Weight;
+    int  Strength;
+    int  Flags          <format=hex>;
+    int  animObject     <name="Animated Object", comment="Runtime pointer, 0 in the file">;
+    int  animationList  <name="Animation List", comment="Runtime pointer, 0 in the file">;
+    int  animCloned     <name="Animation Cloned">;
+    int  doorClass      <name="Door Class">;
+    int  puzzleCount    <name="Puzzle Count">;
+    int  puzzleItemA    <name="Puzzle Item A">;
+    int  puzzleItemB    <name="Puzzle Item B">;
+    int  puzzleItemC    <name="Puzzle Item C">;
+    int  puzzleItemD    <name="Puzzle Item D">;
+    int  userValue      <name="User Value">;
+    int  subClass       <name="Sub Class">;
+    int  disconnectRule <name="Disconnect Rule">;
+    FSkip(4); // Reserved
+    char animFileName[32] <name="Animation File Name", comment="<name>.CHR + <name>.CAL in the GMX; __NULL__ = Unanimated">;
+} OBJECT_TEMPLATE <read=Str("%s | Flags 0x%08X", this.animFileName, this.Flags)>;
+
+//------------------------------------------------------------------------------------------
+
+struct {
+    uint eventGroupsOffset     <name="Event Groups Offset">;
+    uint objectTemplatesOffset <name="Object Templates Offset">;
+
+    FSeek(eventGroupsOffset);
+    uint eventGroupCount <name="Event Group Count">;
+    EVENT_GROUP_HEADER eventGroups[eventGroupCount] <name="Event Groups", optimize=false>;
+
+    FSeek(objectTemplatesOffset);
+    uint templateCount <name="Template Count">;
+    uint Unknown       <comment="Copied to the level state; Usage not traced", format=hex>;
+    FSkip(8); // Reserved
+    OBJECT_TEMPLATE Templates[templateCount] <name="Object Templates", comment="Index = an object node's TemplateKey">;
+} EVX <name="Tomb Raider: Angel of Darkness (Remastered) .EVX Event Groups + Object Templates">;
+
+//------------------------------------------------------------------------------------------

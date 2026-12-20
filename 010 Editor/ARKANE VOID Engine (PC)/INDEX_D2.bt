@@ -33,9 +33,9 @@ typedef struct {
     BigEndian();
     uint   resourceIndex            <name="Resource Index">;
     LittleEndian();
-    String resourceType             <name="Resource Type">;
-    String resourceListingUncooked  <name="Resource Listing (Uncooked)", comment="Uncooked file listing, Referenced in DECLs and the files themselves">;
-    String resourceListingCooked    <name="Resource Listing (Cooked)",   comment="Cooked file listing, the file's actual path">;
+    PString32 resourceType             <name="Resource Type">;
+    PString32 resourceListingUncooked  <name="Resource Listing (Uncooked)", comment="Uncooked file listing, Referenced in DECLs and the files themselves">;
+    PString32 resourceListingCooked    <name="Resource Listing (Cooked)",   comment="Cooked file listing, the file's actual path">;
     BigEndian();
     uint64 resourceOffset           <name="Resource Offset",             comment="Absolute">;
     uint   resourceSizeUncompressed <name="Resource Size (Uncompressed)">;
@@ -45,7 +45,7 @@ typedef struct {
     ushort resourceFlagsSecondary   <name="Resource Flags (Secondary)",  comment="32768: Shared Resource", format=hex>;
     LittleEndian();
 } INDEX_ENTRY <name="File Entry", read=Str("ID: %u | %s | %s | File Offset: %u | File Size (Uncompressed): %u bytes",
-                                     this.resourceIndex, this.resourceType.ActualString, this.resourceListingCooked.ActualString, this.resourceOffset, this.resourceSizeUncompressed)>;
+                                           this.resourceIndex, this.resourceType.actualString, this.resourceListingCooked.actualString, this.resourceOffset, this.resourceSizeUncompressed)>;
 
 //----------------------------------------------------------------------------------------------------------------
 

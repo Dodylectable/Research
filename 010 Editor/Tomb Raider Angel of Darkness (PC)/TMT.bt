@@ -37,11 +37,11 @@ typedef struct {
     VEC3F Positions;
     VEC3F Normals;
     VEC2F UV;
-} TMT_VertexData <read=Str("Position: (%.4f, %.4f, %.4f)", this.Positions.X, this.Positions.Y, this.Positions.Z)>;
+} TMT_VertexData <read=Str("Position: (%f, %f, %f)", this.Positions.X, this.Positions.Y, this.Positions.Z)>;
 
 typedef struct (int totalMorphTargetCount) {
     TMT_VertexData Morph[totalMorphTargetCount] <optimize=false>;
-} VertexBlock <name="Vertex", read=Str("Base Position: (%.4f, %.4f, %.4f)", this.Morph[0].Positions.X, this.Morph[0].Positions.Y, this.Morph[0].Positions.Z)>;
+} VertexBlock <name="Vertex", read=Str("Base Position: (%f, %f, %f)", this.Morph[0].Positions.X, this.Morph[0].Positions.Y, this.Morph[0].Positions.Z)>;
 
 //---------------------------------------------------------------------
 

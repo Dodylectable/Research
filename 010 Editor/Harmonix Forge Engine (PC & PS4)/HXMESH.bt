@@ -19,7 +19,7 @@ LittleEndian();
 typedef enum <uint> {
     BIG    = 0,
     LITTLE = 1
-} ENDIANNESS;
+} HXMESH_ENDIANNESS;
 
 typedef enum <uint> {
     COLOR                = 0,
@@ -30,56 +30,54 @@ typedef enum <uint> {
     PARTICLE             = 6,
     UNSKINNED_COMPRESSED = 7,
     SKINNED_COMPRESSED   = 8
-} VertexType;
+} HXMESH_VERTEX_TYPE;
 
 //---------------------------------------------------------------------
 
 typedef struct {
-    char       Magic[8];
-    ENDIANNESS Endianness;
-    if (Endianness == BIG) BigEndian(); else LittleEndian();
-    uint       Version    <comment="RBVR PC and RB4 PS4 are v15">;
-    VertexType vertexType <name="Vertex Data Type", comment="This determines what type of vertex data this model carries">;
+    char Magic[8];
+    HXMESH_ENDIANNESS Endianess;
+    if (Endianess == BIG) BigEndian(); else LittleEndian();
+    uint Version <comment="RBVR PC and RB4 PS4 are v15">;
+    HXMESH_VERTEX_TYPE vertexType <name="Vertex Data Type", comment="This determines what type of vertex data this model carries">;
 
-    uint VertexCount <name="Vertex Count">;
-    uint FaceCount   <name="Face Count">;
+    uint vertexCount <name="Vertex Count">;
+    uint faceCount   <name="Face Count">;
 
     if (Version >= 12) byte V12Bools[2]  <name="Version 12 Booleans">;
     if (Version >= 13) byte V13Bools[2]  <name="Version 13 Booleans">;
-    if (Version > 3)   byte keepMeshData <comment="bool">;
+    if (Version > 3)   byte keepMeshData <comment="Boolean">;
 
-    uint vertexUsageFlags <name="Vertex Data Usage Flags">;
-    uint faceUsageFlags   <name="Face Data Usage Flags">;
+    uint vertexUsageFlags <name="Vertex Data Usage Flags", format=hex>;
+    uint faceUsageFlags   <name="Face Data Usage Flags", format=hex>;
     if (Version > 10) uint flagOfSorts <name="Flag of Sorts", format=hex>;
 
     VEC4F boundingBox <name="Bounding Box">; // Unsure of the directions
-} Header <name="Header", read=Str("Version %u | Vertex Data Type: %s | %u Vertices | %u Faces", this.Version, EnumToString(this.vertexType), this.VertexCount, this.FaceCount)>;
+} HXMESH_HEADER <name="Header", read=Str("Version %u | Vertex Data Type: %s | %u Vertices | %u Faces", this.Version, EnumToString(this.vertexType), this.vertexCount, this.faceCount)>;
 
 typedef struct { // Base vertex entry without ColorTex or UnskinnedCompressed is 52 bytes long
-    VEC3F  Position;
-    VEC3SS Normal     <comment="Signed">;
-    FSkip(2); // Alignment padding
-    VEC3SS Tangent    <comment="Signed">;
-    FSkip(2); // Alignment padding
-    VEC3SS Bitangent  <comment="Signed, TBN is Left-Handed: (T x B).N = -1">;
-    FSkip(2); // Alignment padding
-    VEC4HF vertexColor <name="Vertex Color", comment="RGBA Format">;
-    VEC2HF UV1;
-    VEC2HF UV2;
+    VEC3F   Position;
+    VEC4SSN Normal;
+    VEC4SSN Tangent;
+    VEC4SSN Bitangent   <comment="TBN is Left-Handed: (T x B).N = -1">;
+    VEC4HF  vertexColor <name="Vertex Color", comment="RGBA Format, Linear Colorspace">;
+    VEC2HF  UV1;
+    VEC2HF  UV2;
 
-    if (header.vertexType == UNSKINNED_COMPRESSED || header.vertexType == SKINNED_COMPRESSED) {
-        VEC4US boneWeights <name="Bone Weights">;
-        VEC4UB boneIndices <name="Bone Indices">;
+    if (Header.vertexType == UNSKINNED_COMPRESSED || Header.vertexType == SKINNED_COMPRESSED) {
+        VEC4USN boneWeights <name="Bone Weights">;
+        VEC4UB  boneIndices <name="Bone Indices">;
     }
-    if (header.vertexType == COLOR_TEX) byte unknownColorTexData[28];
-} Vertex;
+
+    if (Header.vertexType == COLOR_TEX) byte unknownColorTexData[28] <format=hex>;
+} HXMESH_VERTEX;
 
 //---------------------------------------------------------------------
 
 struct {
-    Header header;
-    Vertex Vertices[header.VertexCount] <optimize=false>;
-    VEC3UI Triangles[header.FaceCount]  <optimize=false>;
+    HXMESH_HEADER Header;
+    HXMESH_VERTEX Vertices[Header.vertexCount] <optimize=false>;
+    VEC3UI        Triangles[Header.faceCount]  <optimize=false>;
 } HXMESH <name="Harmonix Forge Engine HXMESH Model">;
 
 //---------------------------------------------------------------------

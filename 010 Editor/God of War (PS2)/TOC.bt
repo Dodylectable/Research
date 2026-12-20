@@ -1,0 +1,71 @@
+//-------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: TOC.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering God of War 1/2's table of contents
+//  Category: File Lists
+// File Mask: GODOFWAR.TOC
+//  ID Bytes: 
+//   History: 
+//-------------------------------------------------------------------
+
+// GoW1 is straightforward; Entries run until EoF and are self-contained, GoW2 stores a file count at the start
+// GoW1's file names are 12 bytes long and GoW2's are double that
+
+// GoW2 has some weird crap going on as well:
+//   Instead of storing a file's offset directly per entry it stores an index to a table below the entries that contains it's offset (Subtract 1 from the value)
+//   The only thing I can think of is that files are spliced? Because these have no explicit count stored for them and can be over the file count itself
+//   And frankly I have no other explanation for this
+// GoW2 also physically has two archives on disk so why do some entries read over 2 for archiveNumber?
+
+//-------------------------------------------------------------------
+
+LittleEndian();
+#include "../Common.bt"
+
+// Switch game types between GOW1 and GOW2 to parse formats properly!
+const string Game <hidden=true> = "GOW1";
+
+//-------------------------------------------------------------------
+
+typedef struct {
+    char fileName[12]  <name="File Name">;
+    uint archiveNumber <name="Archive Number", comment="Zero-Indexed">;
+    uint fileSize      <name="File Size",      comment="Uncompressed">;
+    uint fileOffset    <name="File Offset",    read=Sector>;
+} TOC_ENTRY_GOW1 <read=Str("%s (PART%u.PAK) | %u bytes | Offset: %s",
+                           this.fileName, this.archiveNumber + 1, this.fileSize, Sector(this.fileOffset))>;
+
+typedef struct {
+    char fileName[24]    <name="File Name">;
+    uint fileSize        <name="File Size",         comment="Uncompressed">;
+    uint archiveNumber   <name="Archive Number",    comment="One-Indexed">;
+    uint fileOffsetIndex <name="File Offset Index", comment="Zero-Indexed">;
+} TOC_ENTRY_GOW2 <read=Str("%s (PART%u.PAK) | %u bytes | Offset: %s",
+                           this.fileName, this.archiveNumber, this.fileSize, Sector(this.fileOffsetIndex))>;
+
+typedef struct {
+    uint fileOffset <name="File Offset", comment="Absolute">;
+} ENTRY_OFFSET_TABLE_GOW2 <read=fileOffset>;
+
+//-------------------------------------------------------------------
+
+struct {
+    if (Game == "GOW1") {
+        while (FTell() + sizeof(TOC_ENTRY_GOW1) <= FileSize()) {
+            TOC_ENTRY_GOW1 Entries;
+        }
+    }
+    
+    if (Game == "GOW2") {
+        uint fileCount <name="File Count">;
+        TOC_ENTRY_GOW2 Entries[fileCount];
+
+        local uint fileOffsetCount <name="File Offset Count"> = (FileSize() - FTell()) / sizeof(uint);
+        ENTRY_OFFSET_TABLE_GOW2 fileOffsetTable[fileOffsetCount] <name="Entry Offset Table">;
+    }
+} TOC <name="God of War 1/2 .TOC Table of Contents">;
+
+//-------------------------------------------------------------------

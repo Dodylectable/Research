@@ -1,45 +1,151 @@
-//-------------------------------------------------------------------------------------------------------------
+//--------------------------------------------------------------------------------------------------
 //--- 010 Editor Binary Template
 //
 //      File: VRM.bt
 //   Authors: Dodylectable
-//   Version: 1.0
-//   Purpose: Reverse engineering Legacy of Kain: Soul Reaver I-II | Defiance (Remastered)'s original textures
-//  Category: Archives, Images / Textures
-// File Mask: *(.x64).vrm
+//   Version: 2.0
+//   Purpose: Reverse engineering Legacy of Kain: Defiance Remastered's original (non-HD) textures.
+//  Category: Images / Textures
+// File Mask: *.x64.vrm
 //  ID Bytes: 
 //   History: 
-//-------------------------------------------------------------------------------------------------------------
+//--------------------------------------------------------------------------------------------------
+
+// The game skips the header because it reads the texture counts and IDs from the owning .X64.DRM file and they're read in file order so for custom textures you want to modify both files.
+// Images here are cached by IDs and they can be shared / duplicated, If the second one was requested then the game just recycles the first copy's data from memory.
+// The remaster looks up the IDs from tex.map inside bigfilehd.dat archive and then remaps them to the new fancy DDS textures.
+// The game supports BGRA8, DXT1 and 5 formats but almost exclusively uses the last two; It goes through a lookup table and if no match was found on those three then it doesn't render the texture at all.
 
 LittleEndian();
 
+//--------------------------------------------------------------------------------------------------
+
 typedef enum <ushort> {
-    RGBA32 = 3,
-    DXT1   = 5,
-    DXT5   = 9
-} IMAGE_FORMAT;
+    BGRA8 = 3,
+    DXT1  = 5,
+    DXT5  = 9
+} VRM_FORMAT;
 
-//-------------------------------------------------------------------------------------------------------------
+// Size in bytes of one mip level.
+// Block formats round each dimension up to a whole 4x4 block so the 2x2 and 1x1 levels still take one full block each.
+uint VRM_LevelSize(ushort Format, uint Width, uint Height) {
+    switch (Format) {
+        case BGRA8: return Width * Height * 4;
+        case DXT1:  return ((Width + 3) / 4) * ((Height + 3) / 4) * 8;
+        case DXT5:  return ((Width + 3) / 4) * ((Height + 3) / 4) * 16;
+    }
+    return 0;
+}
+
+// Size in bytes of a whole mip chain; Each level halves both dimensions. (Clamped at 1)
+uint VRM_ChainSize(ushort Format, uint Width, uint Height, uint Levels) {
+    local uint Total = 0;
+    local uint i;
+    for (i = 0; i < Levels; i++) {
+        Total += VRM_LevelSize(Format, Width, Height);
+        Width  = (Width  > 1) ? Width  >> 1 : 1;
+        Height = (Height > 1) ? Height >> 1 : 1;
+    }
+    return Total;
+}
+
+//-------------------------------------------------------------------------------------------------
+// PIXEL DATA
+//-------------------------------------------------------------------------------------------------
+
+// RGB565 endpoint used by both DXT formats, Shown as #RRGGBB.
+string ReadRGB565(ushort C) { return Str("#%02X%02X%02X", ((C >> 11) & 31) * 255 / 31, ((C >> 5) & 63) * 255 / 63, (C & 31) * 255 / 31); }
+
+typedef struct { ubyte B, G, R, A; } VRM_BGRA8 <read=Str("#%02X%02X%02X%02X", this.R, this.G, this.B, this.A)>;
 
 typedef struct {
-    uint imageCount    <name="Image Count">;
-    char imageName[28] <name="Image Name", comment="Can be empty in some archives">;
-} VRM_HEADER <read=Str("%u Images", this.imageCount)>;
+    ushort Color0  <name="Color 0", read=ReadRGB565,  comment="RGB565. Color0 <= Color1 switches the block to 3 colors + transparent black.">;
+    ushort Color1  <name="Color 1", read=ReadRGB565,  comment="RGB565.">;
+    uint   Indices <name="Color Indices", format=hex, comment="2 bits per pixel, row-major starting at the lowest bits.">;
+} VRM_DXT1_BLOCK <name="DXT1 Block", read=Str("%s -> %s", ReadRGB565(this.Color0), ReadRGB565(this.Color1))>;
 
 typedef struct {
-    ushort       imageID     <name="Image ID", comment="Some images have identical IDs">;
-    IMAGE_FORMAT imageFormat <name="Image Format">;
-    ushort       imageWidth  <name="Image Width">, imageHeight   <name="Image Height">;
-    uint         imageSize   <name="Image Size">,  imageMipCount <name="Image Mip Map Count">;
-    byte         imageData[imageSize] <name="Image Data">;
-} VRM_ENTRY <read=Str("Image ID: %u | Image Format: %s | Image Dimensions: %ux%u | Image Size: %u bytes",
-                      this.imageID, EnumToString(this.imageFormat), this.imageWidth, this.imageHeight, this.imageSize)>;
+    ubyte  Alpha0          <name="Alpha 0">;
+    ubyte  Alpha1          <name="Alpha 1">;
+    ubyte  alphaIndices[6] <name="Alpha Indices", comment="48 bits, 3 bits per pixel. Alpha0 > Alpha1 interpolates 8 values, Otherwise 6 values + 0 and 255.", format=hex>;
+    ushort Color0          <name="Color 0",       comment="RGB565. Always 4-color mode in DXT5.", read=ReadRGB565>;
+    ushort Color1          <name="Color 1",       comment="RGB565.", read=ReadRGB565>;
+    uint   colorIndices    <name="Color Indices", comment="2 bits per pixel.", format=hex>;
+} VRM_DXT5_BLOCK <name="DXT5 Block", read=Str("Alpha %u -> %u | %s -> %s", this.Alpha0, this.Alpha1, ReadRGB565(this.Color0), ReadRGB565(this.Color1))>;
 
-//-------------------------------------------------------------------------------------------------------------
+//--------------------------------------------------------------------------------------
+// MIP LEVELS
+// Stored largest first and back to back, No padding or per-level headers between them.
+//--------------------------------------------------------------------------------------
+
+struct VRM_MIP;
+string ReadMip(VRM_MIP &Mip) { return Str("Mip #%u | %ux%u | %u bytes", Mip.Level, Mip.Width, Mip.Height, Mip.Size); }
+
+typedef struct (ushort Format, uint mipWidth, uint mipHeight, uint mipLevel) {
+    local uint Level  <hidden=true> = mipLevel;
+    local uint Width  <hidden=true> = mipWidth;
+    local uint Height <hidden=true> = mipHeight;
+    local uint Size   <hidden=true> = VRM_LevelSize(Format, mipWidth, mipHeight);
+
+    switch (Format) {
+        case BGRA8: VRM_BGRA8      Pixels[mipWidth * mipHeight]                         <optimize=true>; break;
+        case DXT1:  VRM_DXT1_BLOCK Blocks[((mipWidth + 3) / 4) * ((mipHeight + 3) / 4)] <optimize=true>; break;
+        case DXT5:  VRM_DXT5_BLOCK Blocks[((mipWidth + 3) / 4) * ((mipHeight + 3) / 4)] <optimize=true>; break;
+    }
+} VRM_MIP <read=ReadMip>;
+
+//-------------------------------------------------------------------------------------------------------------------
+// IMAGES
+//-------------------------------------------------------------------------------------------------------------------
+// A 16-byte header then the whole mip chain.
+// The game creates the texture with (mipCount + 1) levels and uploads ImageSize bytes as that chain
+// And ImageSize is always exactly the chain's size.
+// Non-power-of-two sizes are accepted by the game (It flags the texture for it) but none are shipped with the game.
+//-------------------------------------------------------------------------------------------------------------------
+
+struct VRM_IMAGE;
+string ReadImage(VRM_IMAGE &Image) { return Str("Image ID: %u | %s | %ux%u | %u Levels | %u bytes", Image.imageID, EnumToString(Image.imageFormat), Image.imageWidth, Image.imageHeight, Image.mipCount + 1, Image.imageSize); }
+
+typedef struct {
+    ushort     imageID     <name="Image ID",     comment="Global image ID: Indexes tex.map for the HD replacement and the game's loaded-image cache. Shared IDs across files are the SAME image.">;
+    VRM_FORMAT imageFormat <name="Image Format", comment="3: BGRA8 | 5: DXT1 | 9: DXT5. Anything else fails to create.">;
+    ushort     imageWidth  <name="Image Width">;
+    ushort     imageHeight <name="Image Height">;
+    uint       imageSize   <name="Image Size",   comment="Bytes of pixel data that follow, Every mip level included.">;
+    uint       mipCount    <name="Mip Count",    comment="EXTRA levels after the base image, The texture has mipCount + 1 levels. Usually a full chain down to 1x1.">;
+
+    local uint Expected <hidden=true> = VRM_ChainSize(imageFormat, imageWidth, imageHeight, mipCount + 1);
+    if (Expected > 0 && Expected == imageSize) {
+        local uint Width  <hidden=true> = imageWidth;
+        local uint Height <hidden=true> = imageHeight;
+        local uint Level  <hidden=true> = 0;
+        for (Level = 0; Level <= mipCount; Level++) {
+            VRM_MIP Mips(imageFormat, Width, Height, Level);
+            Width  = (Width  > 1) ? Width  >> 1 : 1;
+            Height = (Height > 1) ? Height >> 1 : 1;
+        }
+    }
+    else {
+        Warning("Image ID %u: Unexpected size (%u bytes, The format/dimensions/mip count describe %u), Shown as raw data.", imageID, imageSize, Expected);
+        ubyte imageData[imageSize] <name="Image Data (Unrecognized)">;
+    }
+} VRM_IMAGE <read=ReadImage>;
+
+//---------------------------------------------------------------------
+// HEADER
+// Skipped by the game but kept accurate by the original tools though.
+//---------------------------------------------------------------------
+
+typedef struct {
+    uint imageCount          <name="Image Count",      comment="Not read by the game; The owning .x64.DRM's texture list decides how many images are read.">;
+    char firstImageName[28]  <name="First Image Name", comment="Source name of the first image, Matches its tex.map entry without the _<ImageID>.tga suffix. Zero padded.">;
+} VRM_HEADER <read=Str("%u Images | %s", this.imageCount, this.firstImageName)>;
+
+//-------------------------------------------------------------------------------------------------
 
 struct {
     VRM_HEADER Header;
-    if (Header.imageCount > 0) VRM_ENTRY Images[Header.imageCount] <optimize=false>;
-} VRM <name="Legacy of Kain: Soul Reaver | Defiance (Remastered) (.X64).VRM Image Container">;
+    if (Header.imageCount > 0) VRM_IMAGE Images[Header.imageCount] <optimize=false>;
+} VRM <name="Legacy of Kain: Defiance Remastered .X64.VRM Texture Container">;
 
-//-------------------------------------------------------------------------------------------------------------
+//-------------------------------------------------------------------------------------------------

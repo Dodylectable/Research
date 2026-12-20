@@ -1,0 +1,66 @@
+//---------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: SFX.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering the Tomb Raider I-V Remastered sound banks
+//  Category: Audio
+// File Mask: MAIN.SFX
+//  ID Bytes:
+//   History:
+//---------------------------------------------------------------------------
+
+// I-III: <game>\SFX\MAIN.SFX (+ Per language copies in SFX\<LANG>\)
+//  IV-V: <game>\DATA\MAIN.SFX
+// The original TR2/3 MAIN.SFX was the WAVs alone (TR1/TR4/TR5 kept their samples inside each level)
+// The remasters add one game-wide table in front so every level uses the same bank.
+//   I     : short sampleLUT[256], WAVs (198 samples, 44.1 kHz)
+//   II-III: short sampleLUT[370], WAVs (412 / 414 samples)
+//   IV-V  : short sampleLUT[500], uint infoCount, SAMPLE_INFO[infoCount], uint64 levelMasks[500], WAVs
+//           (409 / 473; Every info's Number + WAV count stays within them and the last one ends exactly on the total)
+// sampleLUT[sound effect] = sample info / WAV index (-1 = none). The WAVs are back to back (offset of the next = + 8 + RIFF size).
+
+LittleEndian();
+#include "../Common.bt"
+
+local int LAYOUT <hidden=true> = (ReadUInt(512) == 0x46464952) ? 1 : (ReadUInt(740) == 0x46464952) ? 2 : 4;
+
+//-----------------------------------------------------------------------
+
+typedef struct {
+    short  Number <comment="First WAV">;
+    ubyte  Volume;
+    ubyte  Radius;
+    ubyte  Randomness;
+    byte   Pitch;
+    ushort Flags <format=hex, comment="Bits 2-5: WAV count (Random pick) | Low bits: Loop mode">;
+} SAMPLE_INFO <read=Str("WAV %d | Volume %u", this.Number, this.Volume)>;
+
+typedef struct {
+    char  Magic[4]   <comment="RIFF">;
+    uint  riffSize   <name="RIFF Size">;
+    char  Format[4]  <comment="WAVE">;
+    char  fmtTag[4]  <comment="fmt ">;
+    uint  fmtSize    <name="Format Size">;
+    short formatTag  <name="Format Tag", comment="1 = PCM">;
+    short Channels;
+    uint  sampleRate <name="Sample Rate">;
+    FSeek(startof(this) + 8 + riffSize);
+} WAVE <read=Str("%u Hz | %u bytes", this.sampleRate, this.riffSize + 8)>;
+
+//-----------------------------------------------------------------------
+
+struct {
+    if      (LAYOUT == 1) short sampleLUT[256] <name="Sample LUT", comment="Sound effect -> WAV">;
+    else if (LAYOUT == 2) short sampleLUT[370] <name="Sample LUT", comment="Sound effect -> WAV">;
+    else {
+        short       sampleLUT[500] <name="Sample LUT", comment="Sound effect -> Sample Info">;
+        uint        sampleInfoCount <name="Sample Info Count">;
+        SAMPLE_INFO sampleInfos[sampleInfoCount] <name="Sample Infos">;
+        uint64      sampleAvailable[500] <name="Level Masks", format=hex, comment="Per sample info: bit n = level n uses it (all bits = every level; read into sample_available)">;
+    }
+    while (!FEof() && ReadUInt(FTell()) == 0x46464952) WAVE Waves;
+} SFX <name="Tomb Raider I-V Remastered MAIN.SFX Sound Bank">;
+
+//-----------------------------------------------------------------------

@@ -1,0 +1,76 @@
+//---------------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: XETOC.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering the Spider-Man 3 Xbox 360 prototype's table of contents file
+//  Category: Archives
+// File Mask: amalga_XE.TOC
+//  ID Bytes: 00 00 00 0F 00 00 09 F3
+//   History: 
+//---------------------------------------------------------------------------------------------
+
+// Same signature block as a .XEPACK but shifted to 0x10 with its own three serialized arrays.
+// The file IDs here aren't name hashes; Several run consecutively (0x002547A3 / 0x002547A7) so they look like build-assigned resource IDs.
+// The sizes are exact: ID 0x002547A5 is 0x3000 which is A01.XEPACK byte for byte and ID 0x80524B4C is 0x5BA000 which is CH_SPIDERMAN.XEPACK.
+
+BigEndian();
+
+typedef struct {
+    uint  trailerOffset <name="Trailer Offset", format=hex>;
+    FSkip(12); // Uninitialized Memory
+    uint Version    <format=hex>;
+    uint Signature1 <format=hex>;
+    uint Signature2 <format=hex>;
+    uint Signature3 <format=hex>;
+    uint Signature4 <format=hex>;
+    FSkip(4); // Reserved
+} TOC_HEADER;
+
+typedef struct {
+    uint   runtimePointer_A  <name="Runtime Pointer A",    comment="Dead build machine address", format=hex>;
+    ushort referenceCount    <name="Reference Count">;
+    ushort uninitialized_A   <name="Uninitialized Memory", comment="0xA1A1", format=hex>;
+    uint   runtimePointer_B  <name="Runtime Pointer B",    comment="Dead build machine address", format=hex>;
+    ushort referenceCapacity <name="Reference Capacity",   comment="Rounded up to a multiple of 8">;
+    ushort uninitialized_B   <name="Uninitialized Memory", comment="0xA1A1", format=hex>;
+} TOC_ARRAY_REFERENCE <read=Str("Count %u | Capacity %u", this.referenceCount, this.referenceCapacity)>;
+
+typedef struct {
+    uint   fileID     <name="File ID",     comment="Build-assigned resource ID", format=hex>;
+    uint   fileType   <name="File Type",   comment="0x13 on every entry", format=hex>;
+    uint   fileOffset <name="File Offset", comment="0: Each entry is its own file on disc", format=hex>;
+    uint   fileSize   <name="File Size",   comment="Exact byte size of the .XEPACK">;
+    FSkip(8); // Reserved
+    ushort fileSlot   <name="File Slot",   comment="Index into the trailing ushort array">;
+    ushort fileFlags  <name="File Flags",  format=hex>;
+} TOC_ENTRY <read=Str("0x%X | %u bytes | Slot %u", this.fileID, this.fileSize, this.fileSlot)>;
+
+typedef struct {
+    char  groupName[16]  <name="Group Name">;
+    ubyte groupBody[164] <name="Group">;
+} TOC_GROUP <read=this.groupName>;
+
+//---------------------------------------------------------------------------------------------
+
+struct {
+    TOC_HEADER Header;
+    TOC_ARRAY_REFERENCE arrayReference[3] <name="Array References", optimize=false>;
+    uint Terminator <comment="0xFFFFFFFF", format=hex>;
+
+    FSeek(0xAC);
+    TOC_ENTRY Entries[arrayReference[0].referenceCount] <optimize=false>;
+
+    if (arrayReference[1].referenceCount > 0) {
+        FSeek(0x2CC);
+        TOC_GROUP Groups[arrayReference[1].referenceCount] <name="Groups", optimize=false>;
+    }
+
+    if (arrayReference[2].referenceCount > 0) ushort slotTable[arrayReference[2].referenceCount] <name="Slot Table">;
+
+    FSeek(Header.trailerOffset);
+    ushort Trailer[3] <comment="The three array counts repeated">;
+} XETOC <name="Spider-Man 3 Xbox 360 Prototype .TOC Table of Contents File">;
+
+//---------------------------------------------------------------------------------------------

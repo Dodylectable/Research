@@ -3,13 +3,66 @@
 //
 //      File: CHR.bt
 //   Authors: Dodylectable, Violet
-//   Version: 1.0
+//   Version: 1.3
 //   Purpose: Reverse engineering TR: Angel of Darkness' skeletal models
 //  Category: Models
 // File Mask: *.CHR
 //  ID Bytes: 00 00 00 00
-//   History: 
+//   History:
 //-----------------------------------------------------------------------
+
+// ENGINE RULES (Each one is a crash or a hang when broken; None of them is bounds-checked by the game):
+//   - Material.textureCount <= 4. SYS_DRAW_MATERIAL has itextures[4]; More overflows the material array on the heap.
+//     Slot order is [Diffuse (_D), Specular (_S), Normal (_N), -1] in every model.
+//   - Every material texture index is -1 or < the texture block's count (ptextures[]).
+//     DrawChar_DrawRuns binds ptextures[index].appTexture so an index past the end binds a garbage pointer.
+//   - Every run's materialIndex < materialCount.
+//   - Run faceCount (index count) <= 32767. It's read as a signed short and the min/max scan loops on an unsigned short counter
+//     So 32768+ never terminates (load hang). indicesStart is read unsigned (<= 65535).
+//   - Texture block count = AREA\<this file's name>.MAP entry count. Entry i of the MAP is texture i's HD tile
+//     A texture count larger than the MAP reads names past the end of the MAP buffer.
+//   - Classic (non-_HD) LARA / LARAC1 / LARAC2 / LARAD / LARAS: Their textures go into static caches of 18 entries
+//    (LARAS: 17) created with the original sizes/formats (LaraTextureCache) so keep the same count and dimensions.
+//   - Bone ID = STRING_GetHashValue(boneName); The name is stored upper-case. Skin/mesh IDs use the same hash.
+//   - Positions are short / 16 (= short / 32768 * 2048) around the bone anchor.
+
+// SD / HD PAIRS (tomb6.dll mapActorOnInitResource, animLoadCharWad, animLoadCharWadHD): a character loads <NAME>.CHR, then
+// <NAME>_HD.CHR (DATA\CHAR first, else the level GMX). The _HD file only supplies its mesh data (header[4]) and its textures
+// (header[1] + the AREA MAP); its header, chains and bones are never read. The skeleton, binds and attachment nodes all come
+// from the SD file, and the HD vertices (anchor-relative) are drawn against the SD bones. All 18 vanilla loose pairs carry the
+// same skeleton: re-proportioned bones in an _HD file don't show unless its SD file carries the same skeleton.
+// MAP NAMES: 643 of the 676 shipped character materials name <base>_D / _S / _N; the other 33 borrow another texture's S or N.
+
+// BIND POSES (row vectors, world = bindPose * parent's world): absoluteBind * world = I (the inverse bind) in 73 of the 88
+// DATA\CHAR files. The other 15 (ANTON, AQUATIC, BOAZ_BIG, BOAZ_FLY, CS_STRAHOVA, GUNDERSO, KNIGHT, OBSCURA, PROTO, RAT, RAVEN,
+// STRAHOVA, TRAMPDOG, ...) carry a fixed per-bone offset D = absoluteBind * world; a re-proportioned skeleton keeps D:
+// absoluteBind' = D * inverse(world'). preTransform / postTransform are 0 in every file (runtime scratch).
+
+// BONE FLAGS (tomb6.dll APB_InitBoneFlags, AO_AnimateHierachy, AO_UpdateBounds, the collision code):
+//   Bits 0-1 = the hierarchy. Bones are stored depth first; a bone's parent is the bone before it unless it pops (2): then the
+//   parent saved by the last push (1) is taken. A push saves the bone's parent for a later sibling (two siblings: 1 then 2; more:
+//   1, 3, ..., 3, 2). The game replays this at load into boneIndex / parentBone (both 0 in the file).
+//   0x08 = No animation track (the CAL's tracks skip the bone).  0x20 = Dynamic (rope / cloth: ponytails, "jugs"; posed by physics).
+//   0x80 = Collision sphere (Sphere is read: hit tests, projectiles, bounds); 0x40 always comes with it and nothing tests it.
+//   0x400 = Finger: held at its bind while the object's hand override is on.
+//   LARA_HD: collision bones 0xC0 / 0xC1 / 0xC3, ponytail 0x28 / 0x2A / 0x2B, fingers 0x400 / 0x401.
+//   No other physics data is stored: cloth and ropes are set up per character by hard-coded code (see CLOTH).
+
+// MESH DATA: the word opening it holds the byte size of the mesh data after that word (skin + rigged blocks, without the padding
+// before the texture data) in every original file; the game doesn't check it.
+
+// BLOCK IDS: skinID and meshID are name hashes too (e.g. 0x84C23D2E LARA_EYE_LEFT, 0xC508756C LARA_EYE_RIGHT, 0x9F446678
+// LARA_FACE, 0xB6B40CD7 LARA_FRINGE_CLOTH_S, 0xB6B40CE2 LARA_FRINGE_CLOTH_H); io_scene_xrm's aod_names.py lists the 211
+// recovered so far. A .TMT drives the block whose meshID is its Linked Submesh Hash.
+
+// ATTACHMENTS: Extra matrices posed after the skeleton (Lara's eyes, SD Lara's shotgun + pump, Kurtis's bag, chakram and PSPHERE1/2,
+// Boaz's eyes, the cops' visor + tonfa). Nodes are numbered across all chains in file order; A rigged block with meshFlags bit 2 (5)
+// follows node indexAnimationBone (matrix slot boneCount + node) and its positions are MODEL space, not bone-anchored.
+// Node matrix (row vectors) = T(-scalePivot) * S * T(scalePivot) * T(Offset) * T(-pivot) * preRotation * R * T(pivot) * T(bindOffset)
+// * T(Translation) * the parent bone's matrix. COP_B/COP_C ship their two blocks pointing at each other's node (visor on the HIP chain).
+
+// CLOTH: Not in the file. The game builds it per character (hard-coded parameters) from two rigged blocks found by name hash,
+// <NAME>_CLOTH_H (drawn as is) and <NAME>_CLOTH_S (simulated); Without both blocks the character simply has no cloth.
 
 LittleEndian();
 #include "../Common.bt"
@@ -34,31 +87,54 @@ typedef enum <ushort> { // Padded byte entry
 //-----------------------------------------------------------------------
 
 typedef struct {
-    uint Magic;
+    uint Magic                 <comment="Must be 0 (the loader spins forever otherwise)">;
     uint textureDataOffset     <name="Texture Data Offset">;
     uint skeletonDataOffset    <name="Skeleton Data Offset">;
-    uint Unknown               <format=hex>;
-    uint primaryMeshDataOffset <name="Primary Mesh Data Data Offset">;
+    uint attachmentDataOffset  <name="Attachment Chain Data Offset">;
+    uint primaryMeshDataOffset <name="Primary Mesh Data Offset">;
     uint boneCount             <name="Bone Count">;
+    uint attachmentChainCount  <name="Attachment Chain Count", comment="0 = no table (its offset then equals the skeleton's)">;
+    uint skeletonFlags         <name="Skeleton Flags", format=hex, comment="1 in every file; Copied to the skeleton hierarchy's flags">;
+    FSkip(16); // Uninitialised exporter memory (differs in every file)
 } CHR_HEADER;
 
 typedef struct (uint boneCount) {
     struct {
-        int   boneFlags        <name="Bone Flags">;
-        char  boneName[64]     <name="Bone Name">;
+        int   boneFlags        <name="Bone Flags", format=hex, comment="See BONE FLAGS">;
+        char  boneName[64]     <name="Bone Name", comment="Bytes after the terminator are leftovers of older names in some files">;
         int   boneID           <name="Bone ID">;
-        int   boneIndex        <name="Bone Index">;
-        int   matrixIndex      <name="Bone Matrix Index">;
+        int   boneIndex        <name="Bone Index", comment="0 in the file; Numbered at load">;
+        int   matrixIndex      <name="Bone Matrix Index", comment="0 in the file; Filled at load">;
         VEC4F bindPose[4]      <name="Bone Bind Pose">;
-        VEC4F absoluteBind[4]  <name="Bone Absolute Bind Pose">;
+        VEC4F absoluteBind[4]  <name="Bone Absolute Bind Pose", comment="Inverse of the accumulated bind pose (times a fixed offset in 15 CHRs, see BIND POSES)">;
         VEC4F preTransform[4]  <name="Bone Pre-Transform Pose">;
         VEC4F postTransform[4] <name="Bone Post-Transform Pose">;
-        COLLIDE_SPHERE Sphere  <name="Collide Sphere">;
-        int   physicsFlags     <name="Physics Flags", format=hex>;
-        uint  parentBone       <name="Bone Parent">;
+        COLLIDE_SPHERE Sphere  <name="Collide Sphere", comment="Read only with bone flag 0x80; Other bones hold 0xCD fill or zeros">;
+        int   physicsFlags     <name="Physics Flags", format=hex, comment="0 in every file; Cleared and numbered at load (dynamic bones)">;
+        uint  parentBone       <name="Bone Parent", comment="0 in the file; Replayed at load from bits 0-1 of the flags">;
         FSkip(72); // Reserved
     } Bone[boneCount] <read=boneName, optimize=false>;
-} SkeletonData;
+} CHR_SKELETON_DATA;
+
+typedef struct {
+    uint nodeCount    <name="Node Count">;
+    uint parentBoneID <name="Parent Bone ID", format=hex, comment="Bone ID of the skeleton bone the chain hangs off (HEAD for eyes)">;
+    struct {
+        string nodeName     <name="Node Name">;
+        Align(4);
+        uint  nodeID        <name="Node ID", format=hex, comment="Name hash; Normally the meshID of the rigged block that follows the node">;
+        uint  nodeFlags     <name="Node Flags", comment="Matrix stack: 2 = pop back to the chain's bone first, 1 = push after (siblings are 1, 2)">;
+        Align(16);
+        VEC4F pivot         <name="Pivot", comment="Rotation pivot (model space in SD files, relative to the parent bone in _HD ones)">;
+        VEC4F scalePivot    <name="Scale Pivot">;
+        VEC4F bindOffset    <name="Bind Offset">;
+        VEC4F Offset;
+        VEC4F preRotation[4] <name="Pre-Rotation Matrix">;
+        VEC4F Rotation      <comment="Default quaternion; Replaced by the animation's parent track with this Node ID (in gameplay the eyes always keep it)">;
+        VEC4F Translation   <comment="Always used (animations don't move nodes)">;
+        VEC4F Scale;
+    } Node[nodeCount] <read=nodeName, optimize=false>;
+} CHR_ATTACHMENT_CHAIN;
 
 //-----------------------------------------------------------------------
 
@@ -71,8 +147,8 @@ typedef struct {
     VEC3SB primaryBinormals   <name="Primary Binormals">;
     VEC3SB secondaryTangents  <name="Secondary Tangents">;
     VEC3SB secondaryBinormals <name="Secondary Binormals">;
-    short  BoneWeight         <name="Bone Weights">;
-    ubyte  BoneIndices[2]     <name="Bone Indices">;
+    short  boneWeights        <name="Bone Weights">;
+    ubyte  boneIndices[2]     <name="Bone Indices">;
     VEC2SS UV;
 } SYS_D3D_SKIN_VECTOR_WEIGHTED;
 
@@ -87,65 +163,65 @@ typedef struct {
 typedef struct {
     uint   faceCount <name="Face Count">;
     ushort Indices[faceCount];
-} IndicesData;
+} CHR_INDEX_DATA;
 
 typedef struct {
-    uint numRuns;
+    uint runCount;
     struct Elements {  
-        short  primitiveCount       <name="Primitive Count">;
-        short  faceCount            <name="Face Count">;
-        short  indicesStart         <name="Face Index Start">;
-        ushort materialIndex        <name="Material Index">;
+        short  primitiveCount       <name="Primitive Count", comment="Not used for drawing">;
+        short  faceCount            <name="Face Count", comment="Index count. SIGNED: 32768+ hangs the loader">;
+        ushort indicesStart         <name="Face Index Start">;
+        short  materialIndex        <name="Material Index", comment="< Material Count">;
         short  textureBumpIndex     <name="Texture Bump Index">;
         DRAW_PRIMITIVETYPE faceType <name="Face Type">;
-    } runs[numRuns];
-} RunData;
+    } runs[runCount];
+} CHR_RUN_DATA;
 
 typedef struct {
     int  Unknown     <format=hex>;
-    uint skinID      <name="Skin ID">;
+    uint skinID      <name="Skin ID", format=hex, comment="Name hash (see BLOCK IDS)">;
     uint vertexCount <name="Vertex Count">;
     SYS_D3D_SKIN_VECTOR_WEIGHTED Vertices[vertexCount];
-    IndicesData Faces;
-    RunData runData;
-} SkinData;
+    CHR_INDEX_DATA Faces;
+    CHR_RUN_DATA runData;
+} CHR_SKIN_DATA;
 
 typedef struct {
-    int Unknown            <format=hex>;
-    int meshFlags          <name="Mesh Flags", format=hex>;
-    int meshID             <name="Mesh Hash",  format=hex>;
-    int indexBone          <name="Mesh Index Bone">;
-    int indexAnimationBone <name="Mesh Index Animation Bone">;
+    int Unknown            <format=hex, comment="0 in every file">;
+    int meshFlags          <name="Mesh Flags", format=hex, comment="1, or 5 = attached (see ATTACHMENTS); Bit 2 is set at run time on cloth blocks">;
+    int meshID             <name="Mesh Hash",  format=hex, comment="Name hash (see BLOCK IDS)">;
+    int indexBone          <name="Mesh Index Bone", comment="Skeleton bone; Attached: the attachment node">;
+    int indexAnimationBone <name="Mesh Index Animation Bone", comment="-1; Attached: the attachment node (what the game reads)">;
     uint vertexCount       <name="Vertex Count">;
     SYS_D3D_SKIN_VECTOR_RIGGED Vertices[vertexCount] <optimize=false>;
-    IndicesData Faces;
-    RunData runData;
-} RiggedData;
+    CHR_INDEX_DATA Faces;
+    CHR_RUN_DATA runData;
+} CHR_RIGGED_DATA;
 
 typedef struct {
-    uint Unknown;
-    SkinData skinData;
+    uint meshDataSize <name="Mesh Data Size", comment="Bytes of mesh data after this word (see MESH DATA)">;
+    CHR_SKIN_DATA skinData;
 } CHR_MESH_1;
 
 typedef struct {
-    uint numChildren <name="Mesh Count">;
-    RiggedData riggedData[numChildren] <optimize=false>;
+    uint meshCount <name="Mesh Count">;
+    CHR_RIGGED_DATA riggedData[meshCount] <optimize=false>;
 } CHR_MESH_2;
 
 //-----------------------------------------------------------------------
 
-struct CHR_TEXTURE_DATA{
+struct CHR_TEXTURE_DATA {
     uint materialCount   <name="Material Count">;
     struct Material {
         int textureFlags <name="Texture Flags">;
-        int textureCount <name="Texture Count">;
-        int indexTextures[textureCount] <name="Texture Indices">;
+        int textureCount <name="Texture Count", comment="Max 4 (engine has itextures[4])">;
+        int indexTextures[textureCount] <name="Texture Indices", comment="[_D, _S, _N, -1]; -1 or < the texture block count">;
     } Materials[materialCount] <name="Material", optimize=false>;
 
-    uint textureCount <name="Texture Count">;
-    struct Texture { // This entire section is unused by the remaster.
+    uint textureCount <name="Texture Count", comment="Must equal the AREA .MAP entry count (_HD models)">;
+    struct Texture { // _HD models ship 1x1 stubs; Only the count and order matter (The HD tile comes from the .MAP entry with the same index).
         char  textureFormat[4] <name="Texture Format", comment="Either DXT1/3/5 or RGBA if empty.">;
-        uint  textureUse;
+        uint  textureUse       <name="Texture Use?">;
         uint  frameCount       <name="Texture Frame Count">;
         uint  mipMapCount      <name="Texture Mip Map Count">;
         uint  textureWidth     <name="Texture Width">;
@@ -160,8 +236,13 @@ struct CHR_TEXTURE_DATA{
 struct {
     CHR_HEADER Header;
 
+    if (Header.attachmentChainCount > 0) {
+        FSeek(Header.attachmentDataOffset);
+        CHR_ATTACHMENT_CHAIN attachmentChains[Header.attachmentChainCount] <name="Attachment Chains", optimize=false>;
+    }
+
     FSeek(Header.skeletonDataOffset);
-    SkeletonData Skeleton(Header.boneCount) <optimize=false>;
+    CHR_SKELETON_DATA Skeleton(Header.boneCount) <optimize=false>;
 
     FSeek(Header.primaryMeshDataOffset);
     CHR_MESH_1 mesh1Data <name="Primary Mesh Data",   optimize=false>;

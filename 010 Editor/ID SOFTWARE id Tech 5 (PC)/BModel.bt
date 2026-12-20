@@ -19,36 +19,36 @@ typedef enum <int> {
 } MESH_FLAG;
 
 typedef struct {
-    VEC3F Positions;
-    VEC2F UV;
-    VEC4UB Normals;
-    VEC4UB Tangents;
-    uint   vertexColor <name="Vertex Color", comment="RGBA Format in Linear Colorspace", format=hex>;
+    VEC3F  Position;
+    VEC2F  UV;
+    VEC4UB Normal;
+    VEC4UB Tangent;
+    COLOR_RGBA vertexColor <name="Vertex Color", comment="Linear Colorspace">;
 } MD6_VERTEX;
 
 typedef struct {
     LittleEndian();
-    String materialPath      <name="Material Path">;
+    PString32 materialPath      <name="Material Path">;
     BigEndian();
     uint   materialHash      <name="Material Hash", format=hex>;
     uint   materialMeshIndex <name="Material Mesh Index">;
     uint   vertexStart       <name="Vertex Start">;
     uint   vertexEnd         <name="Vertex End">;
-} MD6_MATERIAL <read=Str("%s | Vertex Start: %u | Vertex End: %u", this.materialPath.ActualString, this.vertexStart, this.vertexEnd)>;
+} MD6_MATERIAL <read=Str("%s | Vertex Start: %u | Vertex End: %u", this.materialPath.actualString, this.vertexStart, this.vertexEnd)>;
 
 //-------------------------------------------------------------------------------------------
 
 typedef struct {
     LittleEndian();
     char Magic[4];
-    uint modelHash          <name="Model Hash", format=hex>;
+    uint modelHash         <name="Model Hash", format=hex>;
     BigEndian();
-    uint stringCount        <name="String Count">;
+    uint stringCount       <name="String Count">;
     LittleEndian();
-    if (stringCount > 0) String assetPath[stringCount] <name="Asset Path", optimize=false>;
+    if (stringCount > 0) PString32 assetPath[stringCount] <name="Asset Path", optimize=false>;
     BigEndian();
-    VEC3F totalBoundingBox  <name="Total Model Bounding Box">;
-    uint  materialCount     <name="Material Count">;
+    VEC3F totalBoundingBox <name="Total Model Bounding Box">;
+    uint  materialCount    <name="Material Count">;
 } MD6_HEADER <name="Header", read=Str("%u Meshes", this.materialCount)>;
 
 typedef struct {

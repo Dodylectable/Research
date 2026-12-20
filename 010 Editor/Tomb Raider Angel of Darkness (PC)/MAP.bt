@@ -7,12 +7,27 @@
 //   Purpose: Reverse engineering Tomb Raider: Angel of Darkness Remastered's texture lists
 //  Category: File Lists
 // File Mask: *.MAP
-//  ID Bytes: 
-//   History: 
+//  ID Bytes:
+//   History:
 //------------------------------------------------------------------------------------------
 
-// The textures are inside the TEX folder.
-// Each entry is 16 bytes long but most textures are 15 characters long only.
+// The textures are inside the TEX folder and each entry is 16 bytes long but most textures are 15 characters long only.
+//
+// HOW THE ENGINE USES IT (tomb6.dll / tomb456.exe, names from their PDBs):
+//   - AREA\<CHR name>.MAP: animLoadCharWadHD / sysAddSkinTexturesToTextureArray. Entry i becomes the HD tile of the CHR's
+//     embedded texture i, for i < the CHR's EMBEDDED TEXTURE COUNT (not this count; no bounds check -> keep them equal).
+//   - AREA\<LEVEL>_Z<zone>.MAP: the zone's GMX textures, then AREA\WEAPONS.MAP fills the zone's 312 extra texture slots
+//     (104 synthetic [D,S,N] materials that .MSH static meshes use).
+//   - Preloaded once at boot and resident in every zone: WEAPONS (except entries 168-206 and 234-242), LARA_HD, LARAC1_HD,
+//     LARAC2_HD, LARAD_HD, LARAS_HD, LARACL_HD, LARAD_BETA_HD, KURTIS_HD (286 unique names in 1.0.x).
+//   - S_AddHDTile dedupes by name (strncmp 16), then vid_loadTile_TR6 loads TEX\<name>.DDS into ONE GL texture array:
+//     texDesc[4] = 512 x 512, 768 layers, 6 mips, BC7. Layer 0 = TEX\WHITE.DDS, so 767 unique HD names per zone, total.
+//   - Every zone switch resets to the preloaded tiles, then re-adds DEF_D/L/N/S, the zone MAP, WEAPONS and EVERY loaded
+//     character's MAP. Tile #768 is written past sTileCache[768] into sysWadStack -> crash on the next WAD read. PARIS1_Z0
+//     is already within a few layers of the limit in vanilla, so any new unique name there crashes.
+//   - The .DDS must be 512 x 512, DX10 header, DXGI_FORMAT_BC7_UNORM (98), 6 mips (512 -> 16). Other sizes are rejected
+//     (the slot falls back to DEF_*); BC1/BC3/RGBA are accepted by the parser but uploaded as BC7 (garbage).
+//   - A name of 16 characters has no terminator and runs into the next entry; keep names <= 15 characters.
 
 //------------------------------------------------------------------------------------------
 

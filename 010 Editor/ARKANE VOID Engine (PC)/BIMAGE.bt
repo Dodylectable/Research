@@ -1,90 +1,233 @@
-//--------------------------------------------------------------------
+//---------------------------------------------------------------------------------------
 //--- 010 Editor Binary Template
 //
 //      File: BIMAGE.bt
-//   Authors: Dodylectable and tjoener
-//   Version: 1.0
+//   Authors: Dodylectable, tjoener
+//   Version: 2.0
 //   Purpose: Reverse engineering VOID Engine's image texture format (DEATHLOOP version)
 //  Category: Images / Textures
-// File Mask: *.bimage    | *.bimage7
-//  ID Bytes: 14 00 00 00 | 42 49 4D 18
-//   History: 
-//--------------------------------------------------------------------
+// File Mask: *.bimage
+//  ID Bytes: 14 00 00 00
+//   History:
+//---------------------------------------------------------------------------------------
 
-// Mip dimensions and embedded mip map count correspond to a BIMAGE if it has more than one mip
-// And uses external "bimage_mip#" (0 to 4) files,
-// If it only has one mip and dimensions then it's in the same BIMAGE.
-// Normal Maps are signed so the used compression is BC5S instead of BC5U.
+// FORMAT FIELDS:
+//   Layout (Bit packing), Type (How to interpret said bits) and Swizzle (Channel order) are separate uints on disk. (As opposed to me thinking it's one field and that's it)
+//   The engine packs them into an bitfield (Layout: 6 | Type: 4 | Swizzle: 3 | Platform Format: 8 | Padding: 11) then gets the DXGI format.
+//   A Type of NONE gives DXGI_FORMAT_UNKNOWN which results in the renderer refusing to create the texture which crashes the game.
+
+// MIP STREAMING (_mipN files):
+//   The header covers the full mip chain (maxNumLevels Levels, Top Size maxWidth x maxHeight).
+//   Only the smallest minNumLevels levels are stored here; the top (maxNumLevels - minNumLevels) levels live in separate files:
+//     <name>.bimage_mipN  =  level N of the FULL chain (_mip0 is the largest).
+//   A _mipN file is the raw level data with no header and its size is exactly that level's size.
+//   (maxNumLevels - minNumLevels) equals the number of _mipN files for every retail texture.
+//   Only 2D textures stream. All cubic and volume textures keep every level here.
+//   Retail chains always stop at the 4x4 block size and not at 1x1.
+//   Resident / Streamed Split: The largest level that fits in 32 KiB stays resident meanwhile everything above streams.
+//   That's 256x256 for 8-byte-block formats (BC1/BC4), 128x128 for 16-byte ones (BC5/BC7) and the same budget on non-square (BC1 256x128, BC5 256x64, BC7 64x512, etc.).
+
+// SLICE ORDER:
+//   Level-major. Within each level, destZ walks through cube faces (0-5), array elements or 3D depth layers.
+//   Slice level 0 is the top resident level (minWidth x minHeight) and not the top of the full chain.
+
+// RETAIL FORMATS BY SUFFIX (2D):
+//   _d / _e / _tr / _s / _fl / _lm / _sh  BC7   UNORM_SRGB  (Note DEATHLOOP's _d is BC1 instead)
+//   _n / _wn                              BC5   SNORM
+//   _g / _mt / _ao / _m / _r / _mask / _h BC4   UNORM
+//   _is                                   BC3   UNORM       (UI, Often non-power-of-two and never streamed)
+//   _wm                                   RGBA8 UNORM
+//   _vf                                   RG8   UNORM       Flags 0x4002 (LINEAR | CPUONLY)
+//   Light probe cubes                     BC6   UINT (UF16) Flags 0x0080 (DONT_SKIP_MIPS)
 
 LittleEndian();
 
-typedef enum <uint> {
-    TYPE_2D    = 0,
-    TYPE_3D    = 1,
-    TYPE_CUBIC = 2
-} IMAGE_TYPE;
+//---------------------------------------------------------------------------------------
 
 typedef enum <uint> {
-    R8_UNORM           = 1,
-    R16_FLOAT          = 2,
-    R32_FLOAT          = 3,
-    R16_UNORM          = 4,
-    R32G32_FLOAT       = 6,
-    R8G8B8A8_UNORM     = 10,
-    R16G16B16A16_FLOAT = 11,
-    R32G32B32A32_FLOAT = 12,
-    BC1_UNORM          = 14,
-    BC3_UNORM          = 16,
-    BC4_UNORM          = 17,
-    BC5_SNORM          = 18,
-    BC6H_UF16          = 19,
-    BC7_UNORM          = 20
-} IMAGE_FORMAT;
+    TT_2D    = 0,
+    TT_3D    = 1, // Volume / Flipbook textures
+    TT_CUBIC = 2  // Light Probes / ipr_* Cubes
+} BIMAGE_TEXTURE_TYPE;
 
-//--------------------------------------------------------------------
+typedef enum <uint> {
+    ARK_GFX_FORMAT_LAYOUT_NONE                        = 0,
+    ARK_GFX_FORMAT_LAYOUT_8                           = 1,
+    ARK_GFX_FORMAT_LAYOUT_16                          = 2,
+    ARK_GFX_FORMAT_LAYOUT_32                          = 3,
+    ARK_GFX_FORMAT_LAYOUT_8_8                         = 4,
+    ARK_GFX_FORMAT_LAYOUT_16_16                       = 5,
+    ARK_GFX_FORMAT_LAYOUT_32_32                       = 6,
+    ARK_GFX_FORMAT_LAYOUT_8_8_8                       = 7,
+    ARK_GFX_FORMAT_LAYOUT_16_16_16                    = 8,
+    ARK_GFX_FORMAT_LAYOUT_32_32_32                    = 9,
+    ARK_GFX_FORMAT_LAYOUT_8_8_8_8                     = 10,
+    ARK_GFX_FORMAT_LAYOUT_16_16_16_16                 = 11,
+    ARK_GFX_FORMAT_LAYOUT_32_32_32_32                 = 12,
+    ARK_GFX_FORMAT_LAYOUT_10_10_10_2                  = 13,
+    ARK_GFX_FORMAT_LAYOUT_BC1                         = 14,
+    ARK_GFX_FORMAT_LAYOUT_BC2                         = 15,
+    ARK_GFX_FORMAT_LAYOUT_BC3                         = 16,
+    ARK_GFX_FORMAT_LAYOUT_BC4                         = 17,
+    ARK_GFX_FORMAT_LAYOUT_BC5                         = 18,
+    ARK_GFX_FORMAT_LAYOUT_BC6                         = 19,
+    ARK_GFX_FORMAT_LAYOUT_BC7                         = 20,
+    ARK_GFX_FORMAT_LAYOUT_ASTC_UNSPECIFIED_BLOCK_SIZE = 21, // ASTC entries exist in the enum but is never used on PC
+    ARK_GFX_FORMAT_LAYOUT_ASTC_4X4                    = 22,
+    ARK_GFX_FORMAT_LAYOUT_ASTC_5X5                    = 23,
+    ARK_GFX_FORMAT_LAYOUT_ASTC_6X6                    = 24,
+    ARK_GFX_FORMAT_LAYOUT_ASTC_8X8                    = 25,
+    ARK_GFX_FORMAT_LAYOUT_ASTC_10X10                  = 26,
+    ARK_GFX_FORMAT_LAYOUT_ASTC_12X12                  = 27,
+    ARK_GFX_FORMAT_LAYOUT_16_8                        = 28,
+    ARK_GFX_FORMAT_LAYOUT_24_8                        = 29,
+    ARK_GFX_FORMAT_LAYOUT_32_8                        = 30,
+    ARK_GFX_FORMAT_LAYOUT_R11G11B10                   = 31
+} BIMAGE_FORMAT_LAYOUT;
+
+typedef enum <uint> {
+    ARK_GFX_FORMAT_TYPE_NONE       = 0, // DXGI_FORMAT_UNKNOWN: Never valid on disk so it results in a crash.
+    ARK_GFX_FORMAT_TYPE_TYPELESS   = 1,
+    ARK_GFX_FORMAT_TYPE_SINT       = 2, // BC6:                 Game doesn't use this.
+    ARK_GFX_FORMAT_TYPE_UINT       = 3, // BC6:                 Game uses this instead of the one above.
+    ARK_GFX_FORMAT_TYPE_SNORM      = 4, // BC5:                 Game uses this for every normal map.
+    ARK_GFX_FORMAT_TYPE_UNORM      = 5,
+    ARK_GFX_FORMAT_TYPE_UNORM_SRGB = 6, // BC1/BC7/8_8_8_8:     Diffuse maps.
+    ARK_GFX_FORMAT_TYPE_FLOAT      = 7
+} BIMAGE_FORMAT_TYPE;
+
+typedef enum <uint> {
+    ARK_GFX_FORMAT_SWIZZLE_NONE          = 0,
+    ARK_GFX_FORMAT_SWIZZLE_RGBA          = 1, // Game uses this for almost all textures
+    ARK_GFX_FORMAT_SWIZZLE_ARGB          = 2,
+    ARK_GFX_FORMAT_SWIZZLE_BGRA          = 3, // Only 2 textures use this (RGBA8 volumes) -> DXGI BGRA8
+    ARK_GFX_FORMAT_SWIZZLE_DEPTH         = 4,
+    ARK_GFX_FORMAT_SWIZZLE_STENCIL       = 5,
+    ARK_GFX_FORMAT_SWIZZLE_DEPTH_STENCIL = 6
+} BIMAGE_FORMAT_SWIZZLE;
+
+// textureFlags_t: stored as a ushort bitmask.
+// At load time the engine also ORs in TO_DONT_SKIP_MIPS for names starting with "fonts" and for names starting with "maps" that contain "probe". That isn't stored on disk.
+#define TO_GENERATE_MIPS          0x0001
+#define TO_LINEAR                 0x0002
+#define TO_COMPUTE_ONLY           0x0008
+#define TO_OVERLAY_MEMORY         0x0010
+#define TO_START_PURGED           0x0020
+#define TO_CAN_BE_UAV             0x0040
+#define TO_DONT_SKIP_MIPS         0x0080
+#define TO_USE_ESRAM              0x0100
+#define TO_USE_HTILE_OR_CMASK     0x0200
+#define TO_STAGING_CPU_WRITE_ONLY 0x0400
+#define TO_VOLATILE               0x1000
+#define TO_RESIDENT_IN_ESRAM      0x2000
+#define TO_CPUONLY                0x4000
+#define TO_DO_NOT_POOL            0x8000
+
+//---------------------------------------------------------------------------------------
+
+string FlagsToString(ushort &F) { 
+    string S = "";
+    if (F == 0) return "None";
+    if (F & TO_GENERATE_MIPS)          S += "GENERATE_MIPS | ";
+    if (F & TO_LINEAR)                 S += "LINEAR | ";
+    if (F & TO_COMPUTE_ONLY)           S += "COMPUTE_ONLY | ";
+    if (F & TO_OVERLAY_MEMORY)         S += "OVERLAY_MEMORY | ";
+    if (F & TO_START_PURGED)           S += "START_PURGED | ";
+    if (F & TO_CAN_BE_UAV)             S += "CAN_BE_UAV | ";
+    if (F & TO_DONT_SKIP_MIPS)         S += "DONT_SKIP_MIPS | ";
+    if (F & TO_USE_ESRAM)              S += "USE_ESRAM | ";
+    if (F & TO_USE_HTILE_OR_CMASK)     S += "USE_HTILE_OR_CMASK | ";
+    if (F & TO_STAGING_CPU_WRITE_ONLY) S += "STAGING_CPU_WRITE_ONLY | ";
+    if (F & TO_VOLATILE)               S += "VOLATILE | ";
+    if (F & TO_RESIDENT_IN_ESRAM)      S += "RESIDENT_IN_ESRAM | ";
+    if (F & TO_CPUONLY)                S += "CPUONLY | ";
+    if (F & TO_DO_NOT_POOL)            S += "DO_NOT_POOL | ";
+    return SubStr(S, 0, Strlen(S) - 3); // Remove the last " | "
+}
+
+// The DXGI format the engine derives.
+// The block formats were read from the engine's switch.
+// The uncompressed rows follow the obvious DXGI equivalents and only the combinations retail uses are listed.
+string DXGIName(uint Layout, uint Type, uint Swizzle) {
+    switch (Layout) {
+        case 14: if (Type == 1) return "BC1_TYPELESS";  if (Type == 5) return "BC1_UNORM"; if (Type == 6) return "BC1_UNORM_SRGB"; break;
+        case 15: if (Type == 1) return "BC2_TYPELESS";  if (Type == 5) return "BC2_UNORM"; if (Type == 6) return "BC2_UNORM_SRGB"; break;
+        case 16: if (Type == 1) return "BC3_TYPELESS";  if (Type == 5) return "BC3_UNORM"; if (Type == 6) return "BC3_UNORM_SRGB"; break;
+        case 17: if (Type == 1) return "BC4_TYPELESS";  if (Type == 5) return "BC4_UNORM"; if (Type == 4) return "BC4_SNORM";      break;
+        case 18: if (Type == 1) return "BC5_TYPELESS";  if (Type == 5) return "BC5_UNORM"; if (Type == 4) return "BC5_SNORM";      break;
+        case 19: if (Type == 1) return "BC6H_TYPELESS"; if (Type == 3) return "BC6H_UF16"; if (Type == 2) return "BC6H_SF16";      break;
+        case 20: if (Type == 1) return "BC7_TYPELESS";  if (Type == 5) return "BC7_UNORM"; if (Type == 6) return "BC7_UNORM_SRGB"; break;
+        case 10:
+            if (Swizzle == 3) { if (Type == 6) return "B8G8R8A8_UNORM_SRGB"; if (Type == 5) return "B8G8R8A8_UNORM"; if (Type == 1) return "B8G8R8A8_TYPELESS"; }
+            if (Type == 6)                     return "R8G8B8A8_UNORM_SRGB"; if (Type == 5) return "R8G8B8A8_UNORM"; break;
+        case  1: if (Type == 5) return "R8_UNORM";           break;
+        case  2: if (Type == 7) return "R16_FLOAT";          break;
+        case  3: if (Type == 7) return "R32_FLOAT";          break;
+        case  4: if (Type == 5) return "R8G8_UNORM";         break;
+        case  6: if (Type == 7) return "R32G32_FLOAT";       break;
+        case 11: if (Type == 7) return "R16G16B16A16_FLOAT"; break;
+        case 12: if (Type == 7) return "R32G32B32A32_FLOAT"; break;
+    }
+    if (Type == 0) return "UNKNOWN (Type is NONE -> game crashes)";
+    return "UNKNOWN / Not Used by Retail";
+}
+
+//---------------------------------------------------------------------------------------
 
 typedef struct {
-    uint         textureID           <name="Texture ID",             comment="Always 20">;
-    IMAGE_TYPE   textureType         <name="Texture Type",           comment="Either 2D, 3D or Cubic">;
-    IMAGE_FORMAT textureFormat       <name="Texture Format",         comment="Refer to the array of enums">;
-    uint         unknownA            <name="Unknown Header Value A", format=hex>;
-    uint         unknownB            <name="Unknown Header Value B", format=hex>;
-    uint         mipWidth            <name="Mip Width",              comment="Highest width value of the header's mip.">;
-    uint         mipHeight           <name="Mip Height",             comment="Highest height value of the header's mip.">;
-    uint         imageWidth          <name="Image Width",            comment="Highest width value of the image altogether, corresponds with _mip0.">;
-    uint         imageHeight         <name="Image Height",           comment="Highest height value of the image altogether, corresponds with _mip0.">;
-    uint         imageDepth          <name="Image Depth",            comment="The depth of the image.">;
-    uint         embeddedMipMapCount <name="Embedded Mip Map Count", comment="How many embedded mip maps in this image.">;
-    uint         mipMapCount         <name="Mip Map Count",          comment="How many mips are in the image.">;
-    FSkip(4); // Reserved
-    uint         imageLevels         <name="Image Levels",           comment="How many levels are in the image.">;
-    FSkip(3); // Reserved
-    uint         someSize            <name="Some Size",              comment="No idea what this is">;
-    uint         unknownC            <name="Unknown Header Value C", format=hex>;
-} BIMAGE_HEADER <read=Str("Texture ID: %u | Texture Type: %s | Texture Format: %s | Texture Dimensions: %ux%u | Texture Depth: %u | Texture Mip Map Count: %u",
-                          this.textureID, EnumToString(this.textureType), EnumToString(this.textureFormat), this.imageWidth, this.imageHeight, this.imageDepth, this.mipMapCount)>;
+    uint   Version         <comment="Must be 20 (0x14) otherwise Read returns 0 and the load fails. All retail files.">;
+    BIMAGE_TEXTURE_TYPE   textureType   <name="Texture Type">;
+    BIMAGE_FORMAT_LAYOUT  formatLayout  <name="Format Layout",  comment="Bit packing / block compression.">;
+    BIMAGE_FORMAT_TYPE    formatType    <name="Format Type",    comment="UNORM/SNORM/SRGB/FLOAT, etc.">;
+    BIMAGE_FORMAT_SWIZZLE formatSwizzle <name="Format Swizzle", comment="Channel order.">;
+    uint   minWidth        <name="Minimum Width",        comment="Top resident level stored in this file (Slice level 0).">;
+    uint   minHeight       <name="Minimum Height">;
+    uint   maxWidth        <name="Maximum Width",        comment="Full-resolution top (= _mip0 when streamed). Always minWidth << (maxNumLevels - minNumLevels).">;
+    uint   maxHeight       <name="Maximum Height">;
+    uint   Depth           <comment="1 except for TT_3D (2 -> 128 retail).">;
+    uint   minNumLevels    <name="Min Num Levels",       comment="Levels stored in this file.">;
+    uint   maxNumLevels    <name="Max Num Levels",       comment="Levels in the full chain. Difference to min = number of _mipN files.">;
+    uint   tailedNumLevels <name="Tailed Num Levels",    comment="if > 0, The smallest N levels are packed into ONE slice (mip tail). 0 on every PC file.">;
+    uint   arraySize       <name="Array Size",           comment="1 for 2D, 6 for most cubes (2 cubes store 1 and still get 6 faces), 2/32 for two texture arrays.">;
+    uint   tilingMode      <name="Tiling Mode",          comment="Converted to the native GPU tile mode on console. 0x80000000 on every PC file.", format=hex>;
+    ubyte  oodleTexLambda  <name="Oodle Texture Lambda", comment="RDO strength used when cooking with Oodle Texture. Retail 0/10/20; 0 = No RDO (Uncompressed, BC4, BC6). Metadata only.">;
+    ushort Flags           <comment="m_flags: textureFlags_t bitmask, see the TO_* defines.", format=hex, read=FlagsToString>;
+    uint   Priority        <name="Streaming Priority",   comment="Retail: 159 (0x9F) = diffuse _d (BC1/BC7 SRGB), 143 (0x8F) = normal _n (BC5 SNORM), 128 (0x80) = Everything else. Copy it from the texture you replace.">;
+} BIMAGE_HEADER <read=Str("BIMAGE v%u | %s | %s | %ux%u (Resident %ux%u) | Depth %u | Levels %u/%u | Array %u",
+                          this.Version, EnumToString(this.textureType), DXGIName(this.formatLayout, this.formatType, this.formatSwizzle),
+                          this.maxWidth, this.maxHeight, this.minWidth, this.minHeight, this.Depth,
+                          this.minNumLevels, this.maxNumLevels, this.arraySize)>;
 
 typedef struct {
-    uint  sliceLevel       <name="Image Slice Level",       comment="Image Slice Level">;
-    uint  sliceDepthLevel  <name="Image Slice Depth Level", comment="Image Slice Depth Level">;
-    uint  sliceWidth       <name="Image Slice Width",       comment="Image Slice Width">;
-    uint  sliceHeight      <name="Image Slice Height",      comment="Image Slice Height">;
-    uint  sliceSize        <name="Image Slice Size",        comment="Image Slice Size">;
-    ubyte slice[sliceSize] <name="Image Slice Data",        comment="Image Slice Data">;
-} BIMAGE_SLICE <name="Image Slice", read=Str("Slice Level: %u | Slice Depth Level: %u | Slice Dimensions: %ux%u | Slice Size: %u",
-                                             this.sliceLevel, this.sliceDepthLevel, this.sliceWidth, this.sliceHeight, this.sliceSize)>;
+    uint  Level          <comment="Mip Level, relative to the resident chain (0 = minWidth x minHeight)">;
+    uint  destZ          <name="Dest Z", comment="Cube face (0-5), array element or 3D depth layer.">;
+    uint  Width          <name="Width">;
+    uint  Height         <name="Height">;
+    uint  dataSize       <name="Data Size">;
+    ubyte data[dataSize] <name="Data", optimize=false>;
+} BIMAGE_SLICE <name="Image Slice", read=Str("Level %u | Z %u | %ux%u | %u bytes",
+                                             this.Level, this.destZ, this.Width, this.Height, this.dataSize)>;
 
-//--------------------------------------------------------------------
+//---------------------------------------------------------------------------------------
 
 struct {
     BIMAGE_HEADER Header;
-    
-    local int sliceCount <hidden=true> = Header.embeddedMipMapCount;
-    switch(Header.textureType) {
-        case TYPE_3D:    sliceCount *= header.Depth; break;
-        case TYPE_CUBIC: sliceCount *= 6; break;
+
+    local uint sliceCount <hidden=true> = 0;
+    local uint Faces      <hidden=true>;
+    local uint i          <hidden=true>;
+    local uint d          <hidden=true>;
+    if (Header.textureType == TT_3D) { // One slice per depth layer per level; Depth halves each level (min 1)
+        for (i = 0; i < Header.minNumLevels; i++) {
+            d = Header.Depth >> i;
+            sliceCount += (d < 1) ? 1 : d;
+        }
+    } else {
+        Faces = (Header.textureType == TT_CUBIC && Header.arraySize == 1) ? 6 : Header.arraySize;
+        if (Header.tailedNumLevels > 0) sliceCount = (Header.minNumLevels - Header.tailedNumLevels + 1) * Faces;
+        else                            sliceCount = Header.minNumLevels * Faces;
     }
     BIMAGE_SLICE imageSlice[sliceCount] <optimize=false>;
-} BIMAGE <name="Arkane Studios VOID Engine .BIMAGE Texture Header">;
+} BIMAGE <name="Arkane Studios VOID Engine .BIMAGE Texture">;
 
-//--------------------------------------------------------------------
+//---------------------------------------------------------------------------------------

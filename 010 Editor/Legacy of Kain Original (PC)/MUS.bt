@@ -1,0 +1,140 @@
+//-------------------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: MUS.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Legacy of Kain: Defiance Remastered's interactive music cues.
+//  Category: Audio
+// File Mask: *.mus
+//  ID Bytes: 4D 75 73 21
+//   History: 
+//     1.0 - Reversed against the game's music loader (defiance.exe 1.0.7, sub_14016DE50 /
+//           sub_14016E040) and validated against Tutorial_BO2 and Ruined_city_combat.
+//         - Header, offset tables, instruments and stream layers. The sequence event data
+//           itself isn't reversed yet and is shown raw.
+//-------------------------------------------------------------------------------------------------
+
+LittleEndian();
+
+//-------------------------------------------------------------------------------------------------
+// HOW THE GAME READS THIS FILE
+//-------------------------------------------------------------------------------------------------
+// A music cue is three files with the same name in bigfile.x64.dat:
+//     <name>.mus     : This file. A MIDI-like sequence plus the instrument table.
+//     <name>.sam     : Raw signed 16-bit mono PCM, Every instrument's sample back to back. No header.
+//                      (All the .sam files checked are byte-identical; It's one shared bank)
+//     <name>.x64.mul : Optional streamed track mixed in as a "layer" (See MUL.bt).
+// The game errors with "Cannot load music files for the '%s' music!" if the .mus or .sam is
+// missing and "has an incorrect version!" if Version isn't 276.
+//-------------------------------------------------------------------------------------------------
+
+//-------------------------------------------------------------------------------------------------
+// INSTRUMENTS
+//-------------------------------------------------------------------------------------------------
+// Each instrument is a slice of the .sam bank. The slices are contiguous: Every instrument's
+// Sample Offset is the previous one's offset + Length * 2, And the last one ends exactly at the
+// end of the .sam file.
+//-------------------------------------------------------------------------------------------------
+
+string NoteName(ubyte Note) {
+    local string Name;
+    switch (Note % 12) {
+        case 0:  Name = "C";  break; case 1:  Name = "C#"; break; case 2:  Name = "D";  break;
+        case 3:  Name = "D#"; break; case 4:  Name = "E";  break; case 5:  Name = "F";  break;
+        case 6:  Name = "F#"; break; case 7:  Name = "G";  break; case 8:  Name = "G#"; break;
+        case 9:  Name = "A";  break; case 10: Name = "A#"; break; default: Name = "B";  break;
+    }
+    return Str("%s%d", Name, Note / 12 - 1);
+}
+
+typedef struct {
+    char  Name[20]      <comment="Zero terminated; Leftover bytes after the terminator are junk from the tools (e.g. 'F#6').">;
+    uint  sampleOffset  <name="Sample Offset", comment="In BYTES, Into the .sam bank.">;
+    uint  loopStart     <name="Loop Start", comment="In samples.">;
+    uint  Length        <comment="In samples (2 bytes each).">;
+    uint  loopEnd       <name="Loop End", comment="In samples. 0 for one-shot instruments.">;
+    uint  sampleRate    <name="Sample Rate">;
+    ubyte Unknown_28    <name="Unknown", format=hex>;
+    ubyte rootNote      <name="Root Note", read=NoteName, comment="MIDI note the sample plays at its own rate. 60 = C4 (Middle C).">;
+    ubyte Unknown_2A[2] <name="Unknown", format=hex>;
+    int   loopMode      <name="Loop Mode", comment="0: One-shot | Nonzero (1 or -1): Loops between Loop Start and Loop End. The sign's meaning is unknown.">;
+    int   runtimeHandle <name="Runtime Handle", comment="Set to -1 by the game at load.">;
+} MUS_INSTRUMENT <read=Str("%s | %u samples @ %u Hz | Root %s%s", this.Name, this.Length, this.sampleRate, NoteName(this.rootNote), this.loopMode ? " | Looped" : "")>;
+
+//-------------------------------------------------------------------------------------------------
+// STREAM LAYERS
+//-------------------------------------------------------------------------------------------------
+// One per streamed track (The matching .x64.mul). The first fields mirror that MUL's header; The
+// floats from +0x1C onward are volume/fade state the music thread updates every frame.
+//-------------------------------------------------------------------------------------------------
+
+typedef struct {
+    uint  sampleRate   <name="Sample Rate",  comment="Same as the .x64.mul header.">;
+    uint  streamID     <name="Stream ID",    format=hex, comment="Differs per file; Not the bigfile hash of the .mul name.">;
+    uint  channelCount <name="Channel Count", comment="Same as the .x64.mul header.">;
+    uint  unknown0C;
+    uint  sampleCount  <name="Sample Count", comment="Same as the .x64.mul header.">;
+    uint  Unknown_14   <name="Unknown", comment="500 in every file checked.", format=hex>;
+    float Unknown_18   <name="Unknown", format=hex>;
+    float Volume       <comment="+0x1C: Current volume; Faded towards Target Volume at runtime.">;
+    float targetVolume <name="Target Volume", comment="+0x20">;
+    float fadeRate     <name="Fade Rate",     comment="+0x24: Runtime.">;
+    float fadeTime     <name="Fade Time",     comment="+0x28: Runtime.">;
+    uint  isFading     <name="Is Fading?",    comment="+0x2C: Runtime.">;
+    float Unknown_30   <comment="+0x30: Clamped to 0..1 at runtime.">;
+    float Unknown_34   <comment="+0x34: Added to +0x30 every update.">;
+    float Pan          <comment="+0x38: Second fader, 0.5 in every file checked so most likely pan (0.5 = Centre).">;
+    float targetPan    <name="Target Pan",  comment="+0x3C">;
+    float panRate      <name="Pan Rate",    comment="+0x40: Runtime.">;
+    float panTime      <name="Pan Time",    comment="+0x44: Runtime.">;
+    uint  isPanning    <name="Is Panning?", comment="+0x48: Runtime.">;
+} MUS_LAYER <read=Str("%u Hz | %u Channels | %u Samples", this.sampleRate, this.channelCount, this.sampleCount)>;
+
+//-------------------------------------------------------------------------------------------------
+// HEADER
+//-------------------------------------------------------------------------------------------------
+
+typedef struct {
+    uint Unknown <format=hex>;
+    uint Offset  <format=hex, comment="Points at a name such as '<Cue>Ctl.txt' (The cue's control script).">;
+} MUS_ENTRY;
+
+typedef struct {
+    char Magic[4]        <comment="Mus!">;
+    uint Unknown_04      <name="Unknown", format=hex, comment="0x1038 in every file checked.">;
+    uint Version         <comment="Must be 276 (0x114).">;
+    uint Unknown_0C[3]   <name="Unknown", format=hex>;
+    uint entryCount      <name="Entry Count">;
+    uint layerCount      <name="Stream Layer Count">;
+    uint Unknown_20      <name="Unknown", format=hex, comment="110 in every file checked.">;
+    uint layerOffset     <name="Stream Layer Offset", format=hex>;
+    uint Unknown_28      <name="Unknown", format=hex>;
+    uint Unknown_2C      <name="Unknown", format=hex, comment="Always Stream Layer Offset - 4.">;
+    uint instrumentCount <name="Instrument Count">;
+    uint sequenceCount   <name="Table A Count", comment="Offsets to sequence data. The first one is where the instrument table ends.">;
+    uint table2Count     <name="Table B Count", comment="Offsets to more sequence data.">;
+} MUS_HEADER <read=Str("Version %u | %u Instruments | %u Layers", this.Version, this.instrumentCount, this.layerCount)>;
+
+//-------------------------------------------------------------------------------------------------
+
+struct {
+    MUS_HEADER Header;
+    if (Header.entryCount > 0)      MUS_ENTRY      Entries[Header.entryCount];
+    if (Header.sequenceCount > 0)   uint           TableA[Header.sequenceCount]        <name="Table A Offsets">;
+    if (Header.table2Count > 0)     uint           TableB[Header.table2Count]          <name="Table B Offsets">;
+    if (Header.instrumentCount > 0) MUS_INSTRUMENT Instruments[Header.instrumentCount] <optimize=false>;
+
+    // Sequence/event data runs from here up to the stream layers.
+    local uint64 SequenceEnd <hidden=true> = Header.layerCount > 0 ? Header.layerOffset : FileSize();
+    if (Header.layerCount > 0 && SequenceEnd >= 4) SequenceEnd -= 4;
+    if (FTell() < SequenceEnd) ubyte sequenceData[SequenceEnd - FTell()] <name="Sequence Data", comment="MIDI-like event bytecode (0xFF-prefixed meta events, Track names, Control script names). Not reversed yet.">;
+    if (Header.layerCount > 0) {
+        if (FTell() < Header.layerOffset) uint layerPrefix <name="Unknown", comment="The dword Header.unknown2C points at.">;
+        FSeek(Header.layerOffset);
+        MUS_LAYER Layers[Header.layerCount];
+    }
+    if (!FEof()) ubyte trailingData[FileSize() - FTell()] <name="Trailing Data">;
+} MUS <name="Legacy of Kain: Defiance Remastered .MUS Music Cue">;
+
+//-------------------------------------------------------------------------------------------------

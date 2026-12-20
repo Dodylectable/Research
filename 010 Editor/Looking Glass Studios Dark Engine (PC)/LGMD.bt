@@ -1,0 +1,247 @@
+//------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: LGMD.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Looking Glass Studios' Dark Engine object model format
+//  Category: Models
+// File Mask: *.bin
+//  ID Bytes: 4C 47 4D 44
+//   History:
+//------------------------------------------------------------------------------------
+
+// The static models of Thief: The Dark Project / Gold, Thief II: The Metal Age and System Shock 2 (Including the remasters)
+// obj\*.bin in the game folder, obj.crf or the remaster's thief.kpf and extracted\obj\. Creatures are LGMM.
+// One file is a tree of subobjects (Door hinges, Levers, The bow's limbs) sharing one vertex table.
+
+// Versions:
+// v2 (OPBOX.BIN only, Its polygons don't fit the v3 records)
+// v3 (Thief: The Dark Project)
+// v4 (Thief: Gold, Thief II: The Metal Age, System Shock 2 and the remasters)
+// v6 (Seven TDP remaster models: plant01/01a/02, NDseaweed, ELTRANSF, WATPUMP, ND-boundsfloor).
+// Every table is found through the header's offsets (From the file start).
+
+// The polygon table is read back to back here which fits v3, v4 and v6.
+// The game itself reaches the polygons through the node tree (Offsets relative to the polygon table) and a few files hold polygons no node lists.
+// v6 has an unknown block between the last polygon and the node table.
+
+// Aux materials (v4+): The originals store translucency (0.0 opaque, up to 1.0); The remaster's own models store 1.0 on nearly every material and 0.0 / 0.8 on a few see-through ones which reads as opacity.
+// I don't know how the remaster's renderer uses the float at the moment.
+
+// Light points (vhots): 1 = A light's source point | 8 = The point a spotlight aims at.
+
+// Conventions:
+//   Z-Up, Units aren't recorded.
+//   Winding: Original polygons wind with their stored plane normal
+//   Sub Object Transform: The three stored vectors are the columns of the rotation then the offset from the parent. The root's matrix is all zeros (Identity).
+//   UV: Two floats per corner.
+//   Text: Names are ASCII in fixed char arrays.
+
+LittleEndian();
+#include "../Common.bt"
+#include "Shared.bt"
+
+//------------------------------------------------------------------------------------
+
+typedef enum <ubyte> {
+    JOINT_NONE     = 0,
+    JOINT_ROTATING = 1,
+    JOINT_SLIDING  = 2
+} LGMD_JOINT_TYPE;
+
+typedef enum <ubyte> {
+    MATERIAL_TEXTURE = 0,
+    MATERIAL_COLOR   = 1
+} LGMD_MATERIAL_TYPE;
+
+typedef enum <ubyte> {
+    NODE_RAW       = 0,
+    NODE_SPLIT     = 1,
+    NODE_CALL      = 2,
+    NODE_VCALL     = 3,
+    NODE_SUBOBJECT = 4
+} LGMD_NODE_TYPE;
+
+// RGB555 in the low 16 bits: 5 bits each, Red highest.
+string ReadRGB555(uint V) { return Str("#%02X%02X%02X", ((V >> 10) & 31) * 255 / 31, ((V >> 5) & 31) * 255 / 31, (V & 31) * 255 / 31); }
+
+//------------------------------------------------------------------------------------
+
+typedef struct {
+    char   ID[4];
+    uint   Version             <comment="2 OPBOX only, 3 originals, 4 Gold / II / Shock 2 / remaster, 6 some remastered models">;
+    char   Name[8];
+    float  Radius;
+    float  maxPolygonRadius    <name="Max Polygon Radius">;
+    VEC3F  BBoxMax             <name="Bounding Box Max">;
+    VEC3F  BBoxMin             <name="Bounding Box Min">;
+    VEC3F  Center;
+    ushort polygonCount        <name="Polygon Count">;
+    ushort vertexCount         <name="Vertex Count">;
+    ushort parameterCount      <name="Parameter Count">;
+    ubyte  materialCount       <name="Material Count">;
+    ubyte  vcallCount          <name="VCall Count">;
+    ubyte  vhotCount           <name="Vhot Count", comment="Attachment points (A torch's flame, A weapon's grip)">;
+    ubyte  subobjectCount      <name="Subobject Count">;
+    uint   subobjectOffset     <name="Subobject Offset", format=hex>;
+    uint   materialOffset      <name="Material Offset", format=hex>;
+    uint   UVOffset            <name="UV Offset", format=hex>;
+    uint   vhotOffset          <name="Vhot Offset", format=hex>;
+    uint   vertexOffset        <name="Vertex Offset", format=hex>;
+    uint   lightOffset         <name="Light Offset", format=hex, comment="Per-corner normals the game lights the model with">;
+    uint   planeNormalOffset   <name="Plane Normal Offset", format=hex>;
+    uint   polygonOffset       <name="Polygon Offset", format=hex>;
+    uint   nodeOffset          <name="Node Offset", format=hex>;
+    uint   modelSize           <name="Model Size">;
+    if (Version >= 4) {
+        uint materialFlags     <name="Material Flags", format=hex>;
+        uint auxMaterialOffset <name="Aux Material Offset", format=hex>;
+        uint auxMaterialSize   <name="Aux Material Size", comment="8 in every shipped file">;
+    }
+} LGMD_HEADER <read=Str("%s v%u | %u Polygons | %u Vertices | %u Subobjects", this.Name, this.Version, this.polygonCount, this.vertexCount, this.subobjectCount)>;
+
+typedef struct {
+    char            Name[8];
+    LGMD_JOINT_TYPE jointType        <name="Joint Type">;
+    int             jointParameter   <name="Joint Parameter", comment="The object property slot that drives the joint (-1 none)">;
+    float           jointMin         <name="Joint Min">;
+    float           jointMax         <name="Joint Max">;
+    VEC3F           Rotation[3]      <comment="Columns of the 3x3 rotation (All zeros on the root: Identity)">;
+    VEC3F           Offset           <comment="From the parent subobject">;
+    short           firstChild       <name="First Child",  comment="-1 none">;
+    short           nextSibling      <name="Next Sibling", comment="-1 none">;
+    ushort          vhotStart        <name="VHot Start">;
+    ushort          vhotCount        <name="VHot Count">;
+    ushort          vertexStart      <name="Vertex Start">;
+    ushort          vertexCount      <name="Vertex Count">;
+    ushort          lightStart       <name="Light Start">;
+    ushort          lightCount       <name="Light Count">;
+    ushort          planeNormalStart <name="Plane Normal Start">;
+    ushort          planeNormalCount <name="Plane Normal Count">;
+    ushort          nodeStart        <name="Node Start">;
+    ushort          nodeCount        <name="Node Count">;
+} LGMD_SUBOBJECT <read=Str("%s (%s)", this.Name, EnumToString(this.jointType))>;
+
+typedef struct {
+    char               Name[16] <comment="Texture file in obj\\txt16 or obj\\txt">;
+    LGMD_MATERIAL_TYPE Type;
+    ubyte              Slot     <comment="v2 / v3 polygons find their material by this slot">;
+    if (Type == MATERIAL_COLOR) {
+        COLOR_RGB Color;
+        ubyte     Zero;
+        uint      RGB555        <read=ReadRGB555(this), format=hex, comment="The same color in 15 bits">;
+    }
+    else {
+        uint      textureHandle <name="Texture Handle", comment="Filled at runtime">;
+        float     UVScale       <name="UV Scale">;
+    }
+} LGMD_MATERIAL <read=Str("%s (%s)", this.Name, EnumToString(this.Type))>;
+
+typedef struct (uint Size) {
+    float Translucency     <comment="0 opaque (Originals); the remaster's models read as opacity">;
+    float selfIllumination <name="Self Illumination">;
+    if (Size > 8) ubyte Extra[Size - 8];
+} LGMD_AUX_MATERIAL <read=Str("Translucency: %f | Self Illumination: %f", this.Translucency, this.selfIllumination)>;
+
+typedef struct {
+    uint  ID <comment="1: light source | 8: spotlight aim">;
+    VEC3F Position;
+} LGMD_VHOT <read=Str("VHot %u", this.ID)>;
+
+typedef struct {
+    ushort      Material;
+    ushort      Vertex;
+    DARK_NORMAL Normal;
+} LGMD_LIGHT <read=Str("Vertex %u %s", this.Vertex, ReadDarkNormal(this.Normal))>;
+
+typedef struct (uint Version) {
+    ushort Index;
+    ushort Data          <comment="v2 / v3: The material slot">;
+    ubyte  Type          <format=hex, comment="(Type & 7) == 3: textured, carries UVs">;
+    ubyte  vertexCount   <name="Vertex Count">;
+    ushort planeNormal   <name="Plane Normal">;
+    float  planeDistance <name="Plane Distance">;
+    ushort Vertices[vertexCount];
+    ushort Lights[vertexCount];
+    if ((Type & 7) == 3) ushort UVs[vertexCount];
+    if (Version >= 4)    ubyte Material <comment="Index into the material table">;
+} LGMD_POLYGON <read=Str("%u Corners | Normal %u", this.vertexCount, this.planeNormal)>;
+
+// Sizes: Raw 19 + 2n, split 31 + 2n, call / vcall 23 + 2n, subobject 3. The polygon lists are offsets into the polygon table.
+typedef struct {
+    LGMD_NODE_TYPE Type;
+    if (Type == NODE_SUBOBJECT) { ushort Subobject; }
+    else {
+        VEC3F  sphereCenter <name="Sphere Center">;
+        float  sphereRadius <name="Sphere Radius">;
+        local int Count = 0;
+        if (Type == NODE_RAW) { ushort polygonCount <name="Polygon Count">; Count = polygonCount; }
+        else if (Type == NODE_SPLIT) {
+            ushort polygonsBefore <name="Polygons Before">;
+            ushort splitNormal    <name="Split Plane Normal">;
+            float  splitDistance  <name="Split Plane Distance">;
+            ushort nodeBehind     <name="Node Behind",   format=hex>;
+            ushort nodeInFront    <name="Node In Front", format=hex>;
+            ushort polygonsAfter  <name="Polygons After">;
+            Count = polygonsBefore + polygonsAfter;
+        }
+        else {
+            ushort polygonsBefore <name="Polygons Before">;
+            ushort Target         <comment="Call: A node offset | VCall: a subobject">;
+            ushort polygonsAfter  <name="Polygons After">;
+            Count = polygonsBefore + polygonsAfter;
+        }
+        if (Count) ushort polygonOffsets[Count] <name="Polygon Offsets", format=hex>;
+    }
+} LGMD_NODE <read=EnumToString(this.Type)>;
+
+//------------------------------------------------------------------------------------
+
+local int i <hidden=true>;
+
+struct {
+    LGMD_HEADER Header;
+
+    // The remaster's v4 / v6 header is longer (Unknown); The first table starts after it.
+    local uint FirstTable <hidden=true> = Header.subobjectOffset;
+    if (Header.materialOffset < FirstTable) FirstTable = Header.materialOffset;
+    if (Header.UVOffset < FirstTable)       FirstTable = Header.UVOffset;
+    if (FTell() < FirstTable) ubyte headerExtra[FirstTable - FTell()] <name="Header (Unknown)">;
+
+    FSeek(Header.subobjectOffset);
+    if (Header.subobjectCount) LGMD_SUBOBJECT Subobjects[Header.subobjectCount];
+
+    FSeek(Header.materialOffset);
+    if (Header.materialCount) LGMD_MATERIAL Materials[Header.materialCount] <optimize=false>;
+
+    if (Header.Version >= 4 && Header.auxMaterialSize >= 8) {
+        FSeek(Header.auxMaterialOffset);
+        for (i = 0; i < Header.materialCount; i++) LGMD_AUX_MATERIAL auxMaterials(Header.auxMaterialSize) <name="Aux Materials">;
+    }
+
+    // Table sizes come from the gaps between offsets: The header has no UV or light counts.
+    FSeek(Header.UVOffset);
+    if (Header.vhotOffset > Header.UVOffset) VEC2F UVs[(Header.vhotOffset - Header.UVOffset) / 8];
+
+    FSeek(Header.vhotOffset);
+    if (Header.vhotCount) LGMD_VHOT Vhots[Header.vhotCount];
+
+    FSeek(Header.vertexOffset);
+    if (Header.lightOffset > Header.vertexOffset) VEC3F Vertices[(Header.lightOffset - Header.vertexOffset) / 12];
+
+    FSeek(Header.lightOffset);
+    if (Header.planeNormalOffset > Header.lightOffset) LGMD_LIGHT Lights[(Header.planeNormalOffset - Header.lightOffset) / 8];
+
+    FSeek(Header.planeNormalOffset);
+    if (Header.polygonOffset > Header.planeNormalOffset) VEC3F planeNormals[(Header.polygonOffset - Header.planeNormalOffset) / 12] <name="Plane Normals">;
+
+    FSeek(Header.polygonOffset);
+    for (i = 0; i < Header.polygonCount && FTell() < Header.nodeOffset; i++) LGMD_POLYGON Polygons(Header.Version);
+    if (FTell() < Header.nodeOffset) ubyte dataAfterPolygons[Header.nodeOffset - FTell()] <name="Data After Polygons", comment="v6 only">;
+
+    FSeek(Header.nodeOffset);
+    while (FTell() < Header.modelSize && FTell() < FileSize() && ReadUByte(FTell()) <= NODE_SUBOBJECT) LGMD_NODE Nodes;
+} LGMD <name="Looking Glass Studios Dark Engine Object Model">;
+
+//------------------------------------------------------------------------------------

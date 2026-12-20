@@ -1,0 +1,25 @@
+//------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: Shared.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Structures every Dark Engine template shares.
+//  Category: Reverse Engineering
+//  Requires: ../Common.bt included by each template first.
+//   History:
+//------------------------------------------------------------------------------------
+
+// A unit normal packed in one 32-bit word: X in bits 31-22 | Y in 21-12 | Z in 11-2 | Bits 1-0 are unused.
+// Each 10-bit lane is moved to the top of a signed short and divided by 16384.
+
+string ReadDarkNormal(uint P) {
+    local short X = (short)((P >> 16) & 0xFFC0);
+    local short Y = (short)((P >> 6) & 0xFFC0);
+    local short Z = (short)((P << 4) & 0xFFC0);
+    return Str("(X: %f | Y: %f | Z: %f)", X / 16384.0, Y / 16384.0, Z / 16384.0);
+}
+
+typedef uint DARK_NORMAL <read=ReadDarkNormal(this), format=hex>;
+
+//------------------------------------------------------------------------------------

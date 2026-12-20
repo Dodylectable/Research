@@ -1,0 +1,185 @@
+//------------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: CAL.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Tomb Raider: Angel of Darkness (Remastered)'s character animation sets
+//  Category: Animation
+// File Mask: *.CAL
+//  ID Bytes: ?? ?? ?? ?? 11 00 00 00
+//   History:
+//------------------------------------------------------------------------------------------
+
+// A .CAL is an entry inside a GMX archive; The levels carry <CHARACTER>.CAL meanwhile cutscenes use <CHARACTER>_<CUTSCENE>.CAL
+// Every offset is relative to the start of the file. Version must be 17.
+
+// Tracks: Track (T) drives the (T)-th bone of the character's CHR that doesn't have the bone flag 0x8. (Those are the simulated _DYNAMIC hair / jiggle bones)
+// The last ParentTrackCount tracks drive attached props. (parentIndices = Their track index; parentTracks = The parent bone's hash)
+// A tracked bone's local matrix is
+//     T(Bind Translation + Offset) * R(Quaternion) * S(Scale) (Column form; The bind rotation is replaced)
+// And it's deformation is world * absolute bind (The CHR's inverse bind). (Untracked bones keep their bind matrix)
+
+// Channels (One per set bit 0-9 of the track flags in bit order):
+//   0-2: Translation Offset XYZ * 0.25
+//   3-5: Quaternion XYZ         * 1/16383
+//   6-8: Scale XYZ              * 1/255
+//     9: Quaternion W           * 1/16383
+// Missing Channels: 0, W 1, Scale 1.
+// Bits 10+ are other flags.
+// Root Track (vtrack): The character's own motion (The bones animate in place) as a velocity per frame:
+//   Bits 0-2: Velocity XYZ * 1/32, Bit 5: Turn about Z in degrees * 1/512 (Shown as "Quaternion Z" below)
+// Per frame the game adds the turn to the heading then moves by the velocity turned by that heading. (Characters face -Y; Right is -X; Positive turns are to the left)
+// Mirrored animations negate X and the turn.
+
+// BLOCKS: A channel is a run of blocks; A block covers the frames after the previous block's last frame up to its own.
+//     0x2: Constant (One short)
+//     0x4: Raw (One short per frame)
+//     0x1: Cubic Bezier (4 shorts; Size 10 = 3 - The first control point is the previous block's last short)
+//     0x8: Last Block
+
+// Animations are 30 FPS
+// Mirrored animations (Flag 0x2, *_MIRROR) point at another animation's tracks; The game swaps left / right bones (hierachy -> bone map) and negates Translation X and Quaternion X / W
+
+LittleEndian();
+#include "../Common.bt"
+
+//------------------------------------------------------------------------------------------
+
+typedef struct {
+    ushort lastFrame <name="Last Frame">;
+    ubyte  Flags     <comment="1 Bezier, 2 Constant, 4 Raw, 8 Last Block", format=hex>;
+    ubyte  Size      <comment="Bytes to the next block">;
+
+    if      (Flags & 2) short Value;
+    else if (Flags & 4) short Values[(Size - 4) / 2];
+    else if (Flags & 1) short controlPoints[(Size - 4) / 2] <name="Control Points">;
+    FSeek(startof(this) + (Size >= 4 ? Size : 4));
+} CAL_BLOCK <read=Str("..%u Flags: %X (%u bytes)", this.lastFrame, this.Flags, this.Size)>;
+
+// Track flag bit -> channel (see Channels above).
+string GetCalChannelName(int Bit) {
+    switch (Bit) {
+        case 0: return "Translation X";
+        case 1: return "Translation Y";
+        case 2: return "Translation Z";
+        case 3: return "Quaternion X";
+        case 4: return "Quaternion Y";
+        case 5: return "Quaternion Z";
+        case 6: return "Scale X";
+        case 7: return "Scale Y";
+        case 8: return "Scale Z";
+        case 9: return "Quaternion W";
+    }
+    return Str("Bit %d", Bit);
+}
+
+typedef struct (uint Offset, int channelBit) {
+    local int   Bit      <hidden=true> = channelBit; // Names are evaluated after the loop has moved on so the bit lives here
+    local uint  Position <hidden=true> = Offset;
+    local ubyte Last     <hidden=true> = 0;
+
+    while (!Last) {
+        FSeek(Position);
+        CAL_BLOCK Block;
+        Last = (Block.Flags & 8) || Block.Size == 0;
+        Position += Block.Size;
+    }
+} CAL_CHANNEL;
+
+typedef struct {
+    uint Flags              <comment="Bits 0-9: Channels Present (TX TY TZ | QX QY QZ | SX SY SZ | QW)", format=hex>;
+    uint channelTableOffset <name="Channel Table Offset">;
+
+    local uint After <hidden=true> = FTell();
+    local  int Count <hidden=true> = 0, b;
+
+    for (b = 0; b < 10; b++) if (Flags & (1 << b)) Count++;
+    if (Count && channelTableOffset) {
+        FSeek(channelTableOffset);
+        uint channelOffsets[Count] <name="Channel Offsets">;
+        local int c = 0;
+        for (b = 0; b < 10; b++) {
+            if (!(Flags & (1 << b))) continue;
+            CAL_CHANNEL Channels(channelOffsets[c], b) <name=GetCalChannelName(this.Bit)>;
+            c++;
+        }
+    }
+    FSeek(After);
+} CAL_TRACK <read=Str("Flags: %X", this.Flags)>;
+
+typedef struct (uint trackCount, uint Mirrored) {
+    uint  tracksOffset <name="Tracks", format=hex>;
+    CAL_TRACK rootTrack <name="Root Track (vtrack)", comment="Root Motion">;
+    local uint After <hidden=true> = FTell();
+    if (!Mirrored && trackCount && tracksOffset) { FSeek(tracksOffset); CAL_TRACK Tracks[trackCount] <optimize=false>; }
+    FSeek(After);
+} CAL_ANIMATION_DATA;
+
+typedef struct (int animIndex) {
+    local int Index <hidden=true> = animIndex;
+    char Name[64];
+    uint Data              <format=hex>;
+    uint blendRanges       <name="Blend Ranges", format=hex>;
+    uint Links             <format=hex>;
+    uint Keys              <name="Keys", format=hex, comment="Events: {time, type, data}">;
+    uint parentTracks      <name="Parent Tracks", format=hex>;
+    uint parentIndices     <name="Parent Indices", format=hex>;
+    uint FXNodes           <name="FX Nodes", format=hex>;
+    uint Flags             <comment="0x2 = mirrored copy of another animation's tracks", format=hex>;
+    uint animationID       <name="Animation ID", format=hex>;
+    uint altAnimationID    <name="Alternate Animation ID", format=hex>;
+    uint frameCount        <name="Frame Count">;
+    uint trackCount        <name="Track Count">;
+    uint linkRangeCount    <name="Link Range Count">;
+    uint blendRangeCount   <name="Blend Range Count">;
+    uint keyCount          <name="Key Count">;
+    uint parentTrackCount  <name="Parent Track Count">;
+    uint FXNodeCount       <name="FX Node Count">;
+    local uint After <hidden=true> = FTell();
+
+    if (Data) {
+        FSeek(Data);
+        CAL_ANIMATION_DATA Data(trackCount, Flags & 2);
+    }
+
+    if (parentTrackCount && parentTracks)  {
+        FSeek(parentTracks);
+        uint parentTrackData[parentTrackCount] <name="Parent Tracks", format=hex>;
+    }
+
+    if (parentTrackCount && parentIndices) {
+        FSeek(parentIndices);
+        uint parentIndexData[parentTrackCount] <name="Parent Indices">;
+    }
+
+    if (keyCount && Keys) {
+        FSeek(Keys);
+        struct {
+            uint keyTime <name="Key Time">;
+            uint keyType <name="Key Type", format=hex>;
+            uint keyData <name="Key Data", format=hex>;
+        } Keys[keyCount] <name="Keys">;
+    }
+    FSeek(After);
+} CAL_ANIMATION <read=Str("%s (%u Frames, %u Tracks)", this.Name, this.frameCount, this.trackCount)>;
+
+//------------------------------------------------------------------------------------------
+
+struct {
+    uint animationCount      <name="Animation Count">;
+    uint Version             <comment="17">;
+    uint animationDataOffset <name="Animation Offsets">;
+    uint linkPathCount       <name="Link Path Count">;
+    uint linkPathDataOffset  <name="Link Paths", comment="{sourceID, destID, linkCount, -> links} (16 bytes)">;
+    uint userData            <name="User Data",  format=hex>;
+    FSeek(animationDataOffset);
+    uint animationOffsets[animationCount] <name="Animation Offsets">;
+    local int a;
+    for (a = 0; a < animationCount; a++) {
+        FSeek(animationOffsets[a]);
+        CAL_ANIMATION Animations(a) <name=Str("Animation %d", this.Index)>;
+    }
+} CAL <name="Tomb Raider: Angel of Darkness (Remastered) .CAL Animation Set">;
+
+//------------------------------------------------------------------------------------------

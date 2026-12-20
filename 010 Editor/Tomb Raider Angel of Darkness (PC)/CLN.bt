@@ -1,0 +1,85 @@
+//------------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: CLN.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Tomb Raider: Angel of Darkness (Remastered)'s level collision
+//  Category: Levels
+// File Mask: *.CLN
+//  ID Bytes: FF FF FF FF
+//   History:
+//------------------------------------------------------------------------------------------
+
+// <LEVEL>.CLN is an entry of DATA\MAPS\<LEVEL>.GMX (see GMX.bt), loaded by mapLoadGMX for levels with collision (not the menus).
+// It's the static collision of the whole level: one octree over one triangle soup. Every shipped level parses with the layout below.
+
+// LAYOUT: [octree nodes, 80 bytes each][triangles, 48 bytes each][u16 triangle index lists][more u16 lists]
+//   Nodes:     the root is at 0 and the nodes are one contiguous array of Root.TotalChildren + 1, every child after its parent.
+//              Children[] offsets are relative to the FILE.
+//   Triangles: start right after the nodes ("triangle base" = 80 * (Root.TotalChildren + 1)). Every node's Triangles and TriangleIndices
+//              offsets are relative to the triangle base; Triangles is 0 in every node (one shared array), so the triangle count is
+//              Root.TriangleIndices / 48.
+//   Indices:   a leaf (ChildCount 0) lists TotalTriangles u16 triangle indices at TriangleIndices. The low 14 bits index Triangles;
+//              a few entries have both top bits set (0xC000 | n: 59 of 24116 in PARIS1, meaning not traced). A subtree's leaf lists
+//              sit back to back, so an inner node's TriangleIndices / TotalTriangles cover all of them (true in every shipped level).
+//   After the leaf lists: more u16 lists in the same index space, ending in 0xC000 | n words (not traced; likely the per-room / per-mesh
+//              collision strips that the zone modules' StripIndices refer to). Then zero padding to the GMX's 2048-byte sectors.
+
+// SPACE: collision space = world / 1024 (colInitialise builds a 1/1024 scale-down matrix and a 1024 scale-up one). World is RMX.bt's
+// world: Z up, ~400 units per metre. PARIS1's tree spans world X -23545..-3686, Y -12589..7866, Z -536..11301.
+
+// TRIANGLES store only the two coordinates that aren't the plane's dominant axis; Flags (1, 2, 3) = that dominant axis + 1 (X, Y, Z).
+// The "X" fields hold the first remaining axis and the "Y" fields the second (dominant X: Y then Z; Y: X then Z; Z: X then Y). The left-out
+// coordinate comes from the plane:   dominant = -(D + N[a] * a + N[b] * b) / N[dominant]
+// Rebuilt this way, PARIS1's 7444 triangles reach exactly the root's bounds. CollisionType is the surface (0 plain; 256, 303, 512, ... ;
+// per-surface footsteps / climb / slide rules live in the game code).
+
+LittleEndian();
+#include "../Common.bt"
+
+//------------------------------------------------------------------------------------------
+
+typedef struct { // OCTTREENODE_STRUCT_RAW, 80 bytes
+    uint   Parent          <name="Parent", format=hex, comment="0xFFFFFFFF at the root; not used by the loader">;
+    uint   TriangleIndices <name="Triangle Indices", comment="Offset of the u16 index list, from the triangle base">;
+    uint   Triangles       <name="Triangles", comment="Offset of the triangle array, from the triangle base (0 everywhere)">;
+    ushort ChildCount      <name="Child Count", comment="0 = leaf">;
+    ushort ChildFlags      <name="Child Flags", format=hex, comment="Looks like one bit per occupied octant; 0 at every leaf">;
+    VEC3F  BBoxMin         <name="Bounds Minimum">;
+    uint   TotalChildren   <name="Total Children", comment="Every node below this one">;
+    VEC3F  BBoxMax         <name="Bounds Maximum">;
+    uint   TotalTriangles  <name="Total Triangles", comment="Leaf: length of its index list">;
+    uint   Children[8]     <name="Children", comment="File offsets; the first ChildCount are used">;
+} OCTREE_NODE <read=Str("%s | %u triangles | %u children", this.ChildCount ? "Node" : "Leaf", this.TotalTriangles, this.ChildCount)>;
+
+typedef enum <uint> {
+    AXIS_X = 1,
+    AXIS_Y = 2,
+    AXIS_Z = 3
+} DOMINANT_AXIS;
+
+typedef struct { // COLLISIONTRIANGLE_STRUCT, 48 bytes
+    VEC4F         Plane         <name="Plane", comment="Unit normal (X, Y, Z) and D: N . p + D = 0">;
+    float         Ax, Bx, Cx    <comment="First remaining axis of corners A, B, C">;
+    DOMINANT_AXIS Flags         <name="Dominant Axis", comment="The axis left out of the corners (rebuilt from Plane)">;
+    float         Ay, By, Cy    <comment="Second remaining axis of corners A, B, C">;
+    uint          CollisionType <name="Collision Type", comment="Surface type">;
+} COLLISION_TRIANGLE <read=Str("%s | Normal (%.2f, %.2f, %.2f) | Type %u", EnumToString(this.Flags), this.Plane.X, this.Plane.Y, this.Plane.Z, this.CollisionType)>;
+
+//------------------------------------------------------------------------------------------
+
+struct {
+    local uint nodeCount     <hidden=true> = ReadUInt(28) + 1;
+    local uint triangleBase  <hidden=true> = 80 * nodeCount;
+    local uint triangleCount <hidden=true> = ReadUInt(4) / 48;
+    local uint indexCount    <hidden=true> = ReadUInt(44);
+
+    OCTREE_NODE        Nodes[nodeCount]                <name="Octree Nodes", comment="Nodes[0] is the root">;
+    if (triangleCount > 0) COLLISION_TRIANGLE Triangles[triangleCount] <name="Triangles">;
+    FSeek(triangleBase + ReadUInt(4));
+    if (indexCount > 0) ushort TriangleIndices[indexCount] <name="Leaf Triangle Indices", format=hex>;
+    if (!FEof()) ushort Strips[(FileSize() - FTell()) / 2] <name="Strip Data", format=hex, comment="Not traced (see the header); zero padding at the end">;
+} CLN <name="Tomb Raider: Angel of Darkness (Remastered) .CLN Level Collision">;
+
+//------------------------------------------------------------------------------------------

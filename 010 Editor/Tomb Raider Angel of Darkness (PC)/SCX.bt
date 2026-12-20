@@ -1,0 +1,79 @@
+//------------------------------------------------------------------------------------------==
+//--- 010 Editor Binary Template
+//
+//      File: SCX.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Tomb Raider: Angel of Darkness (Remastered)'s level scripts
+//  Category: Levels
+// File Mask: *.SCX
+//  ID Bytes: 02 01 00 00
+//   History:
+//------------------------------------------------------------------------------------------==
+
+// <LEVEL>.SCX holds the level's scripts: Compiled Pawn (Small) AMX programs run by the engine's AMX interpreter.
+// mapLoadGMX first tries the loose file <path><LEVEL>.SCX, then the GMX entry (see GMX.bt). Menus and test levels have none.
+
+// LAYOUT: u32 version (0x102), u32 script count, then per script:
+//   u32 hash, u32 size, padding to a 16-byte boundary (from the file start), then size bytes, then padding to 4 bytes.
+// After the scripts: u32 symlink count and {sym, hash} pairs, one per script in every shipped level (hash = the script's hash).
+
+// AMX: magic 0xF1E0, file / AMX version 6, flags 4 = compact encoding. The stored size is the compact image (Header.Size) plus
+// Header.Stp spare bytes (the program is expanded in place, then needs Stp bytes of data / heap / stack); in all 179 shipped scripts.
+// The first Header.Size bytes are a standard compact AMX image.
+
+LittleEndian();
+#include "../Common.bt"
+
+//------------------------------------------------------------------------------------------
+
+typedef struct {
+    int    Size                  <comment="Bytes of the (compact) image">;
+    ushort Magic                 <format=hex, comment="0xF1E0">;
+    ubyte  fileVersion           <name="File Version">;
+    ubyte  AMXVersion            <name="AMX Version", comment="6">;
+    short  Flags                 <format=hex, comment="4 = Compact Encoding">;
+    short  definitionSize        <name="Definition Size", comment="Bytes per public / native record">;
+    int    codeOffset            <name="Code Offset">;
+    int    dataOffset            <name="Data Offset">;
+    int    heapStart             <name="Heap Start">;
+    int    stackTop              <name="Stack Top">;
+    int    entryPoint            <name="Entry Point", comment="-1 = No main()">;
+    int    publicsOffset         <name="Publics Offset">;
+    int    nativesOffset         <name="Natives Offset">;
+    int    librariesOffset       <name="Libraries Offset">;
+    int    publicVariablesOffset <name="Public Variables Offset">;
+    int    tagsOffsets           <name="Tags Offset">;
+    int    nameTableOffset       <name="Name Table Offset">;
+} AMX_HEADER;
+
+typedef struct {
+    uint Hash <format=hex>;
+    uint Size <comment="= Program.Header.Size + Program.Header.stackTop">;
+    if (PaddingTo(FTell(), 16)) ubyte Padding[PaddingTo(FTell(), 16)];
+
+    local uint Start <hidden=true> = FTell();
+    struct {
+        AMX_HEADER Header <name="Header">;
+        ubyte      Image[Header.Size - 56] <comment="Compact-encoded code and data">;
+    } Program;
+    FSeek(Start + Size);
+    if (PaddingTo(Size, 4)) ubyte Alignment[PaddingTo(Size, 4)];
+} SCRIPT <read=Str("0x%08X | %u bytes", this.Hash, this.Program.Header.Size)>;
+
+typedef struct {
+    uint scriptSymbol <name="Script Symbol", format=hex>;
+    uint scriptHash   <name="Script Hash",   format=hex>;
+} SYMLINK <read=Str("0x%08X -> 0x%08X", this.scriptSymbol, this.scriptHash)>;
+
+//------------------------------------------------------------------------------------------
+
+struct {
+    uint Version     <format=hex, comment="0x102">;
+    uint scriptCount <name="Script Count">;
+    if (scriptCount > 0) SCRIPT Scripts[scriptCount] <optimize=false>;
+    uint symlinkCount <name="Symlink Count">;
+    if (symlinkCount > 0) SYMLINK Symlinks[symlinkCount] <optimize=false>;
+} SCX <name="Tomb Raider: Angel of Darkness (Remastered) .SCX Level Scripts">;
+
+//------------------------------------------------------------------------------------------

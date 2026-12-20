@@ -1,0 +1,516 @@
+//----------------------------------------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: PCM.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering Legacy of Kain: Soul Reaver I-II's object format (Animations / Levels / Models)
+//  Category: Animations | Levels | Models
+// File Mask: *.pcm
+//  ID Bytes:
+//   History:
+//----------------------------------------------------------------------------------------------------------------
+
+LittleEndian();
+#include "../Common.bt"
+
+//-------------------------------------------------------------------------------------------------
+// HOW THE GAME READS THIS FILE
+//-------------------------------------------------------------------------------------------------
+// Paths:
+// - objects \kain2\object\<name>\<name>.pcm
+// - areas \kain2\area\<area>\bin\<area><n>.pcm.
+// The remaster opens the loose file first and only then BIGFILE.DAT:
+// - 1\AREA\<AREA>\BIN\<UNIT>.PCM
+// - 1\OBJECT\<NAME>\<NAME>.PCM
+// Patch units and add ones the BIGFILE lacks (the lair* units, aluka13, etc.)
+
+// The file starts with a relocation table, uint count then count offsets padded with zeros to a multiple of 512 DWORDs (count included).
+// The DATA follows; Every pointer field inside it is an offset from the data's start (0 = null) and each relocation is the data offset of one such field.
+
+// Root of the data: An Object_x86 (objects) or a Level_x86 (areas). Levels are told apart by versionNumber at +0xF0, 0x3C20413B in every unit file I've seen.
+
+// Z-Up Right Handed; Models are stored in their bind pose with every vertex local to its segment (Bind Position = Vertex + The chain of segment pivots).
+
+// NORMALS: A vertex's normal is an index into the engine's fixed table gNormalList (Soul Reaver, 244 int16 xyz entries, 4096 = 1.0; Soul Reaver 2 and Defiance add 8 diagonals for 252).
+// The model's own normalList holds one dummy entry. The table is in the Blender plugin (lok_pcm.LOK_NORMALS).
+
+// TEXTURES: Page = clut & 0x1FFF, A 256x256 A1R5G5B5 page in TEXTURES.BIG. UVs are byte coordinates on the page; tpage only carries leftover PSX bits.
+// The remaster draws terrain pages with the HD tiles AREA\TEX_HD.MAP names (int[6000 pages][16 cells of 64x64 texels] -> TEX\[M\|B\]<n/16>_<n%16>.DDS, -1 = none).
+//-------------------------------------------------------------------------------------------------
+
+local uint   g_RelocationCount <hidden=true> = ReadUInt(0);
+local uint64 g_Data            <hidden=true> = 4 * ((g_RelocationCount + 512) / 512 * 512);
+
+// File offset of a data pointer. (Or -1 for null / Outside of the file)
+int64 Resolve(uint Pointer) {
+    if (Pointer == 0 || g_Data + Pointer >= FileSize()) return -1;
+    return g_Data + Pointer;
+}
+
+typedef struct { uint Offset <format=hex, comment="Offset from the start of the data (0 = null).">; } PCM_PTR <read=(this.Offset ? Str("Data + 0x%X", this.Offset) : "null")>;
+
+string ReadDataString(uint Pointer) { return Resolve(Pointer) >= 0 ? ReadString(Resolve(Pointer)) : ""; }
+
+typedef struct { uint Offset <format=hex, comment="Data offset of a pointer field the loader rebases.">; } PCM_RELOCATION <read=Str("+0x%X -> 0x%X", this.Offset, ReadUInt(g_Data + this.Offset))>;
+
+//------------------
+// MODELS (Objects)
+//------------------
+
+typedef struct {
+    VEC3SS Position    <comment="Local to the vertex's segment (See Segments).">;
+    ushort normalIndex <name="Normal Index", comment="Index into gNormalList (244 entries, see the header).">;
+} PCM_MVERTEX <read=Str("(%d, %d, %d) | Normal ID: %u", this.Position.X, this.Position.Y, this.Position.Z, this.normalIndex)>;
+
+typedef struct {
+    VEC2UB UV0;
+    ushort CLUT     <format=hex, comment="& 0x1FFF = Texture Page.">;
+    VEC2UB UV1;
+    ushort TPage    <format=hex, comment="Leftover PSX bits; Not the page.">;
+    VEC2UB UV2;
+    FSkip(1); // Padding
+    byte   sortPush <name="Sort Push">;
+    uint   Color    <format=hex, comment="0x00BBGGRR">;
+} PCM_TEXTURE_MT3 <read=Str("Page %u | (%u,%u) (%u,%u) (%u,%u)", this.CLUT & 0x1FFF, this.UV0.X, this.UV0.Y, this.UV1.X, this.UV1.Y, this.UV2.X, this.UV2.Y)>;
+
+typedef struct {
+    local int64 Here <hidden=true>;
+
+    VEC3US Position;
+    ubyte  normalIndex <name="Normal Index", comment="Face normal index (gNormalList).">;
+    ubyte  Flags       <format=hex, comment="Bit 1: Textured (Color is then a TextureMT3 offset)">;
+    uint   Color       <format=hex, comment="0x00BBGGRR, Or with flags & 2 the data offset of this face's TextureMT3.">;
+    if (Flags & 2 && Resolve(Color) >= 0) {
+        Here = FTell();
+        FSeek(Resolve(Color)); PCM_TEXTURE_MT3 Texture; FSeek(Here);
+    }
+} PCM_MFACE <read=Str("%u, %u, %u%s", this.Position.X, this.Position.Y, this.Position.Z, (this.Flags & 2) ? " | Textured" : "")>;
+
+typedef struct {
+    int     Flags       <format=hex>;
+    short   firstTri    <name="First Face">;
+    short   lastTri     <name="Last Face">;
+    short   firstVertex <name="First Vertex">;
+    short   lastVertex  <name="Last Vertex">;
+    VEC3SS  Pivot       <comment="Relative to the parent segment.">;
+    short   Parent      <comment="-1 (or the segment itself) for a root.">;
+    PCM_PTR hitInfo     <name="Hit Info", comment="Hit faces / spheres / boxes.">;
+} PCM_SEGMENT <read=Str("Parent %d | Pivot (%d, %d, %d) | Vertices %d-%d", this.Parent, this.Pivot.X, this.Pivot.Y, this.Pivot.Z, this.firstVertex, this.lastVertex)>;
+
+typedef struct {
+    local int64 Here <hidden=true>;
+
+    int     vertexCount   <name="Vertex Count">;
+    PCM_PTR vertexList    <name="Vertex List">;
+    int     normalCount   <name="Normal Count", comment="1: A dummy (Vertices index the global table).">;
+    PCM_PTR normalList    <name="Normal List">;
+    int     faceCount     <name="Face Count">;
+    PCM_PTR faceList      <name="Face List">;
+    int     segmentCount  <name="Segment Count">;
+    PCM_PTR segmentList   <name="Segment List">;
+    PCM_PTR aniTextures   <name="Animated Textures", comment="AniTex_x86: count + {texture, frames, speed}.">;
+    short   maxRad        <name="Bounding Radius">;
+    FSkip(2); // Reserved
+    int     maxRadSq      <name="Bounding Radius Squared">;
+    PCM_PTR multiSpline   <name="Multi Spline">;
+    PCM_PTR startTextures <name="Textures Start", comment="First TextureMT3 of this model.">;
+    PCM_PTR endTextures   <name="Textures End">;
+
+    Here = FTell();
+    if (segmentCount > 0 && Resolve(segmentList.Offset) >= 0) { FSeek(Resolve(segmentList.Offset)); PCM_SEGMENT Segments[segmentCount] <optimize=false>; }
+    if (vertexCount  > 0 && Resolve(vertexList.Offset)  >= 0) { FSeek(Resolve(vertexList.Offset));  PCM_MVERTEX Vertices[vertexCount]  <optimize=false>; }
+    if (faceCount    > 0 && Resolve(faceList.Offset)    >= 0) { FSeek(Resolve(faceList.Offset));    PCM_MFACE   Faces[faceCount]       <optimize=false>; }
+    FSeek(Here);
+} PCM_MODEL <read=Str("%d Vertices | %d Faces | %d Segments", this.vertexCount, this.faceCount, this.segmentCount)>;
+
+//-------------------------------------------------------------------------------------------------
+// ANIMATIONS (objects)
+//-------------------------------------------------------------------------------------------------
+// The object's animList holds animationCount data offsets of G2 animation keylists (0 = None).
+// The keylist doesn't store a segment count: it is model 0's segmentCount.
+
+// TIME: Keys are timePerKey apart in 1/3000 s (100 = one frame at 30 fps).
+
+// CHANNELS: Per segment up to nine, picked by the masks: Rotation XYZ (Euler; matrix = Rz * Ry * Rx,
+// column vectors), scale XYZ, translation XYZ (offset from the parent; defaults to the segment's pivot).
+// A segment's local matrix is T * R * S. Segment 0's translation is Root Motion. The data is split in sections (runs of segments the game can play different animations on); A section ends
+// where the next one's data starts.
+
+// CHANNEL (16-bit words, kind = top 3 bits of word 0):
+//   0 / 7 raw: one short per key | 1 constant: word 1 | 2 adaptive delta: low byte = step index,
+//   word 1 = key 0, then 4 bits per key (IMA-ADPCM style) | 3 linear: low 12 bits = words that follow; key 0, then pieces (low 11 bits a signed rise, top 5
+//   bits a key span). Units: rotation 4096 per turn (low 12 bits), scale 4096 = 1.
+//-------------------------------------------------------------------------------------------------
+local uint   g_AnimMask[256]  <hidden=true>; // Per segment: channel bits (Rotation 0-2, Scale 4-6, Translation 8-10)
+local int64  g_AnimSection[8] <hidden=true>; // File offset of each section's channel data
+
+int GetBit(int64 Base, int Bit) { return (ReadUByte(Base + (Bit >> 3)) >> (Bit & 7)) & 1; }
+
+string GetChannelName(int Index) {
+    switch (Index) {
+        case  0: return "Rotation X";
+        case  1: return "Rotation Y";
+        case  2: return "Rotation Z";
+        case  3: return "";
+        case  4: return "Scale X";
+        case  5: return "Scale Y";
+        case  6: return "Scale Z";
+        case  7: return "";
+        case  8: return "Translation X";
+        case  9: return "Translation Y";
+        case 10: return "Translation Z";
+        default: return "";
+    }
+}
+
+string ReadAnimChannelData(int64 At) {
+    local int Kind = ReadUShort(At) >> 13;
+
+    if (Kind == 0 || Kind == 7) return "Raw";
+    if (Kind == 1) return Str("Constant %d", ReadShort(At + 2));
+    if (Kind == 2) return Str("Adaptive Delta from %d", ReadShort(At + 2));
+    if (Kind == 3) return Str("Linear from %d", ReadShort(At + 2));
+    return "?";
+}
+
+typedef struct (int Keys, int channelIndex) {
+    local int cIndex <hidden=true> = channelIndex; // Bit in the segment's mask (see GetChannelName)
+    local int Kind   <hidden=true> = ReadUShort(FTell()) >> 13;
+    
+    if (Kind == 0 || Kind == 7) { short Values[Keys] <name="Values", comment="One per key">; }
+    else if (Kind == 1) {
+        ushort Head  <format=hex>;
+        short  Value;
+    }
+    else if (Kind == 2) {
+        ubyte  stepIndex <name="Step Index">;
+        ubyte  kindByte  <name="Kind", format=hex, comment="Top 3 bits = 2">;
+        short  Key;
+        ushort Codes[(Keys + 3) / 4] <format=hex, comment="4 bits per key: bit 3 sign, bits 0-2 step fractions">;
+    }
+    else if (Kind == 3) {
+        ushort Head <format=hex, comment="Low 12 bits: words that follow">;
+        short  Key;
+        if ((Head & 0xFFF) > 1) ushort Pieces[(Head & 0xFFF) - 1] <name="Pieces", format=hex, comment="Low 11 bits signed rise, top 5 bits key span">;
+    }
+} ANIM_CHANNEL <read=ReadAnimChannelData(startof(this))>;
+
+// Names are evaluated when 010 shows a field after the loop that declared it has moved on: a struct keeps its own index and a name function reads it.
+string ChannelName(ANIM_CHANNEL &Channel) { return GetChannelName(Channel.cIndex); }
+
+typedef struct (uint Mask, int Keys, int segmentIndex, int sectionIndex) {
+    local int Index   <hidden=true> = segmentIndex;
+    local int Section <hidden=true> = sectionIndex;
+    local int Bit     <hidden=true>;
+    for (Bit = 0; Bit < 11; Bit++) {
+        if ((Mask >> Bit) & 1) {
+            ANIM_CHANNEL Channel(Keys, Bit) <name=ChannelName>;
+        }
+    }
+} ANIM_SEGMENT;
+
+string SegmentName(ANIM_SEGMENT &Segment) { return Str("Segment %d (Section %d)", Segment.Index, Segment.Section); }
+
+struct PCM_ANIMATION;
+string ReadAnimation(PCM_ANIMATION &Animation) {
+    if (Animation.Placeholder) return Str("Placeholder %s", Animation.Name);
+    return Str("%u Keys every %d | %d Segments", Animation.keyCount, Animation.timePerKey, Animation.Segments);
+}
+
+typedef struct (int SegmentCount) {
+    local int64 Start       <hidden=true> = FTell();
+    local int   Placeholder <hidden=true> = ReadUInt(Start) == 0x0FACE0FF;
+    local int   Segments    <hidden=true> = SegmentCount;
+    local int   s           <hidden=true>;
+    local int   b           <hidden=true>;
+    local int   Kind        <hidden=true>;
+    local int   Position    <hidden=true>;
+    local int   Section     <hidden=true>;
+    local int64 MaskStart   <hidden=true>;
+    local ubyte KindBits    <hidden=true>;
+    local int   Run         <hidden=true>;
+    local int   KindCount   <hidden=true>;
+
+    if (Placeholder) {
+        uint   Magic <name="Placeholder", format=hex, comment="0x0FACE0FF: A named stand-in; No data">;
+        FSkip(2); // Unused
+        string Name  <name="Name">;
+    } else {
+        ubyte  sectionCount <name="Section Count">;
+        ubyte  tailTime[3]  <name="Tail Times", comment="Sections 0-2">;
+        ushort keyCount     <name="Key Count">;
+        short  timePerKey   <name="Time Per Key", comment="1/3000 s; 100 = One frame at 30 fps">;
+        FSkip(8); // Reserved
+        PCM_PTR effectList  <name="Effects", comment="Effect keys (null = none)">;
+        uint   sectionData[sectionCount] <name="Section Data", format=hex, comment="Data offsets">;
+        for (s = 0; s < sectionCount && s < 8; s++) g_AnimSection[s] = g_Data + sectionData[s];
+
+        // Channel masks: kinds byte, then 3 bits per segment for each present kind, each run padded to 8 bits.
+        MaskStart = FTell();
+        KindBits  = ReadUByte(MaskStart);
+        Run       = AlignUp(Segments * 3, 8);
+        KindCount = (KindBits & 1) + ((KindBits >> 1) & 1) + ((KindBits >> 2) & 1);
+
+        ubyte kinds <name="Channel Kinds", format=hex, comment="1 rotation | 2 scale | 4 translation">;
+        if (Run * KindCount > 0) ubyte maskBits[(Run * KindCount) / 8] <name="Channel Masks", format=hex, comment="3 bits (x y z) per segment per kind, LSB first">;
+
+        for (s = 0; s < 256; s++) g_AnimMask[s] = 0;
+        Position = 8;
+        for (Kind = 0; Kind < 3; Kind++) {
+            if (!((KindBits >> Kind) & 1)) continue;
+            for (s = 0; s < Segments && s < 256; s++)
+                for (b = 0; b < 3; b++) g_AnimMask[s] |= GetBit(MaskStart, Position + 3 * s + b) << (Kind * 4 + b);
+            Position += Run;
+        }
+
+        // Channels, segment by segment through the sections.
+        if (sectionCount > 0) FSeek(g_AnimSection[0]);
+        Section = 0;
+        for (s = 0; s < Segments && s < 256; s++) {
+            while (Section + 1 < sectionCount && FTell() == g_AnimSection[Section + 1]) Section++;
+            if (g_AnimMask[s]) ANIM_SEGMENT Segment(g_AnimMask[s], keyCount, s, Section) <name=SegmentName>;
+        }
+    }
+} PCM_ANIMATION <read=ReadAnimation>;
+
+typedef struct {
+    local int64 Here         <hidden=true>;
+    local int   i            <hidden=true>;
+    local int   AnimSegments <hidden=true>;
+
+    int     objectFlags      <name="Object Flags", format=hex>;
+    short   objectID         <name="Object ID">;
+    short   SFXFileHandle    <name="SFX File Handle">;
+    short   modelCount       <name="Model Count">;
+    short   animationCount   <name="Animation Count">;
+    PCM_PTR modelList        <name="Model List", comment="modelCount pointers to _Model_x86.">;
+    PCM_PTR animList         <name="Animation List">;
+    short   introDist        <name="Intro Distance">;
+    short   vIntroDist       <name="Intro Distance (Vertical)">;
+    short   removeDist       <name="Remove Distance">;
+    short   vRemoveDist      <name="Remove Distance (Vertical)">;
+    PCM_PTR Data;
+    PCM_PTR Script;
+    PCM_PTR Name             <read=ReadDataString(this.Offset), comment="Padded with '_' to 8 characters.">;
+    PCM_PTR soundData        <name="Sound Data">;
+    int     objectFlags2     <name="Object Flags 2", format=hex>;
+    short   sectionA         <name="Section A">;
+    short   sectionB         <name="Section B">;
+    short   sectionC         <name="Section C">;
+    short   effectCount      <name="Effect Count">;
+    PCM_PTR effectList       <name="Effect List">;
+    PCM_PTR relocationList   <name="Relocation List">;
+    PCM_PTR relocationModule <name="Relocation Module">;
+    short   VRAMSize[4]      <name="VRAM Size", comment="X | Y | W | H">;
+
+    Here = FTell();
+    if (Resolve(modelList.Offset) >= 0)
+        for (i = 0; i < modelCount; i++) {
+            FSeek(Resolve(ReadUInt(Resolve(modelList.Offset) + 4 * i)));
+            PCM_MODEL Model;
+        }
+    if (Resolve(animList.Offset) >= 0 && animationCount > 0 && modelCount > 0 && Resolve(modelList.Offset) >= 0) {
+        AnimSegments = ReadInt(Resolve(ReadUInt(Resolve(modelList.Offset))) + 0x18); // model 0's segmentCount
+        for (i = 0; i < animationCount; i++) {
+            if (Resolve(ReadUInt(Resolve(animList.Offset) + 4 * i)) < 0) continue;
+            FSeek(Resolve(ReadUInt(Resolve(animList.Offset) + 4 * i)));
+            PCM_ANIMATION Animations(AnimSegments);
+        }
+    }
+    FSeek(Here);
+} PCM_OBJECT <read=Str("%s | %d Models | %d Animations", ReadDataString(this.Name.Offset), this.modelCount, this.animationCount)>;
+
+//-------------------------------------------------------------------------------------------------
+// AREAS
+//-------------------------------------------------------------------------------------------------
+
+typedef struct {
+    VEC3SS Position;
+    ushort RGB15 <format=hex>;
+    COLOR_RGB Color   <comment="B: Baked vertex light, PSX style: 128 = neutral (The game draws Texture * Color * 2).">;
+    ubyte  Code  <format=hex>;
+} PCM_TVERTEX <read=Str("(%d, %d, %d) | RGB: (%u %u %u)", this.Position.X, this.Position.Y, this.Position.Z, this.Color.R, this.Color.G, this.Color.B)>;
+
+typedef struct {
+    VEC2UB UV0;
+    ushort CLUT <format=hex, comment="& 0x1FFF = Texture Page and the TEX_HD.MAP row">;
+    VEC2UB UV1;
+    ushort TPage <format=hex>;
+    VEC2UB UV2;
+    ushort Attributes <format=hex>;
+} PCM_TEXTURE_FT3 <read=Str("Page %u | (%u,%u) (%u,%u) (%u,%u)", this.CLUT & 0x1FFF, this.UV0.X, this.UV0.Y, this.UV1.X, this.UV1.Y, this.UV2.X, this.UV2.Y)>;
+
+typedef struct {
+    VEC3UB Position;
+    ubyte  Attributes    <format=hex>;
+    byte   sortPush      <name="Sort Push">;
+    ushort normalIndex   <name="Normal Index",   comment="Index into the terrain's normal list.">;
+    ushort textureOffset <name="Texture Offset", comment="Byte offset of this face's TextureFT3 from startTextureList; 0xFFFF = Untextured.">;
+} PCM_TFACE <read=Str("%u, %u, %u | Texture %s", this.Position.X, this.Position.Y, this.Position.Z, this.textureOffset == 0xFFFF ? "none" : Str("+0x%X", this.textureOffset))>;
+
+typedef struct {
+    char   objectName[16]      <name="Object Name">;
+    int    introNumber         <name="Intro Number">;
+    int    uniqueID            <name="Unique ID">;
+    VEC4SS Rotation            <name="Rotation", comment="XYZ and W component is padding: 4096 per turn; Applied Z then Y and X">;
+    VEC3SS Position            <name="Position">;
+    short  boundingRadiusMax   <name="Bounding Radius">;
+    int    boundingRadiusMaxSQ <name="Bounding Radius (Squared)">;
+    int    Flags               <format=hex>;
+    PCM_PTR Data;
+    PCM_PTR Instance           <comment="Runtime.">;
+    PCM_PTR multiSpline        <name="Multi Spline">;
+    PCM_PTR Signal;
+    short  spectralLightGroup  <name="Spectral Light Group">;
+    short  meshColor           <name="Mesh Color">;
+    VEC3SS spectralPosition    <name="Spectral Position", comment="Where the intro stands in the spectral realm.">;
+    FSkip(2); // Reserved
+} PCM_INTRO <read=Str("%s #%d | (%d, %d, %d)", this.objectName, this.introNumber, this.Position.X, this.Position.Y, this.Position.Z)>;
+
+typedef struct {
+    PCM_PTR BSPRoot        <name="BSP Root">;
+    PCM_PTR startLeaves    <name="Leaves Start", comment="Sphere, faceList, faceCount, flags, boxes.">;
+    PCM_PTR endLeaves      <name="Leaves End">;
+    VEC3SS  globalOffset   <name="Global Offset">;
+    short   Flags          <format=hex>;
+    VEC3SS  localOffset    <name="Local Offset">;
+    short   ID             <name="ID">;
+    int     splineID       <name="Spline ID">;
+    PCM_PTR instanceSpline <name="Instance Spline", comment="Moving trees (platforms) follow this spline.">;
+} PCM_BSP_TREE <read=Str("ID %d | Flags 0x%X", this.ID, this.Flags)>;
+
+typedef struct {
+    local int64 Here <hidden=true>;
+
+    short   unitChangeFlags                <name="Unit Change Flags", format=hex>;
+    FSkip(6); // Reserved
+    int     introCount                     <name="Intro Count">;
+    PCM_PTR introList                      <name="Intro List">;
+    int     vertexCount                    <name="Vertex Count">;
+    int     faceCount                      <name="Face Count">;
+    int     normalCount                    <name="Normal Count">;
+    PCM_PTR vertexList                     <name="Vertex List">;
+    PCM_PTR faceList                       <name="Face List">;
+    PCM_PTR normalList                     <name="Normal List", comment="_Normal (8 bytes: int16 xyz, pad).">;
+    PCM_PTR animationList                  <name="Animated Textures">;
+    FSkip(4); // Reserved
+    PCM_PTR streamUnits                    <name="Stream Units", comment="The units this one connects to (portals).">;
+    PCM_PTR startTextureList               <name="Textures Start">;
+    PCM_PTR endTextureList                 <name="Textures End">;
+    PCM_PTR morphDiffList                  <name="Morph Diff List", comment="Spectral realm vertex offsets.">;
+    PCM_PTR morphColorList                 <name="Morph Color List", comment="Spectral realm vertex colors.">;
+    int     BSPTreeCount                   <name="BSP Tree Count">;
+    PCM_PTR BSPTreeArray                   <name="BSP Trees">;
+    PCM_PTR morphNormalIndex               <name="Morph Normal Indices">;
+    PCM_PTR Signals;
+    PCM_PTR associatedAnimatedTextureData  <name="Associated Texture Animation Data">;
+
+    Here = FTell();
+    if (vertexCount > 0 && Resolve(vertexList.Offset) >= 0) { FSeek(Resolve(vertexList.Offset)); PCM_TVERTEX Vertices[vertexCount]; }
+    if (faceCount   > 0 && Resolve(faceList.Offset)   >= 0) { FSeek(Resolve(faceList.Offset));   PCM_TFACE   Faces[faceCount]; }
+    if (Resolve(startTextureList.Offset) >= 0 && endTextureList.Offset > startTextureList.Offset) {
+        FSeek(Resolve(startTextureList.Offset));
+        PCM_TEXTURE_FT3 Textures[(endTextureList.Offset - startTextureList.Offset) / 12 + 1] <comment="Faces point in here by byte offset (textoff).">;
+    }
+    if (introCount   > 0 && Resolve(introList.Offset)    >= 0) { FSeek(Resolve(introList.Offset));    PCM_INTRO    Intros[introCount]; }
+    if (BSPTreeCount > 0 && Resolve(BSPTreeArray.Offset) >= 0) { FSeek(Resolve(BSPTreeArray.Offset)); PCM_BSP_TREE BSPTrees[BSPTreeCount]; }
+    FSeek(Here);
+} PCM_TERRAIN <read=Str("%d Vertices | %d Faces | %d Intros | %d BSP Trees", this.vertexCount, this.faceCount, this.introCount, this.BSPTreeCount)>;
+
+typedef struct {
+    local int64 Here <hidden=true>;
+
+    PCM_PTR terrain                    <name="Terrain">;
+    PCM_PTR lightList                  <name="Light List">;
+    int     VMObjectCount              <name="VM Object Count">;
+    PCM_PTR VMObjectList               <name="VM Object List">;
+    int     spotLightCount             <name="Spot Light Count">;
+    PCM_PTR spotLightList              <name="Spot Light List">;
+    int     pointLightCount            <name="Point Light Count">;
+    PCM_PTR pointLightList             <name="Point Light List">;
+    int     spotSpectralLightCount     <name="Spectral Spot Light Count">;
+    PCM_PTR spotSpectralLightList      <name="Spectral Spot Light List">;
+    int     pointSpecturalLightCount   <name="Spectral Point Light Count">;
+    PCM_PTR pointSpecturalLightList    <name="Spectral Point Light List">;
+    int     backgroundObjectCount      <name="Background Object Count">;
+    PCM_PTR backgroundObjectList       <name="Background Object List">;
+    int     waterZLevel                <name="Water Z Level">;
+    VEC4UB  backgroundColor            <name="Background Color",    comment="RGB + Pad">;
+    VEC4UB  spectralColor              <name="Spectral Color",      comment="RGB + Pad">;
+    VEC2US  fogBounds                  <name="Fog Bounds",          comment="Far, Near">;
+    VEC2US  spectralFogBounds          <name="Spectral Fog Bounds", comment="Far, Near">;
+    VEC2US  waterFogBounds             <name="Water Fog Bounds",    comment="Far, Near">;
+    int     depthQBlendStart           <name="DepthQ Blend Start">;
+    PCM_PTR spectrallightList          <name="Spectral Light List">;
+    int     cameraCount                <name="Camera Count">;
+    PCM_PTR cameraList                 <name="Camera List">;
+    int     bspPlaneError              <name="BSP Plane Error">;
+    int     VGroupCount                <name="VGroup Count">;
+    PCM_PTR VGroupList                 <name="VGroup List">;
+    int     deathZ                     <name="Death Z">;
+    int     Flags                      <format=hex>;
+    PCM_PTR startSignal                <name="Start Signal">;
+    int     introCount                 <name="Intro Count">;
+    PCM_PTR introList                  <name="Intro List", comment="Same list as the terrain's">;
+    PCM_PTR backgroundAnimationList    <name="Background Animation List">;
+    int     hotSpotCount               <name="Hot Spot Count">;
+    PCM_PTR hotSpotList                <name="Hot Spot List">;
+    PCM_PTR objectNameList             <name="Object Name List">;
+    int     depthQFogStart             <name="DepthQ Fog Start">;
+    int     morphLastStep              <name="Morph Last Step">;
+    PCM_PTR worldName                  <name="World Name", read=ReadDataString(this.Offset)>;
+    short   VRAMSize[4]                <name="VRAM Size">;
+    VEC2US  holdFogBounds              <comment="Far, Near">;
+    int     enemyUnitCount             <name="Enemy Unit Count">;
+    PCM_PTR enemyUnitsNames            <name="Enemy Unit Names">;
+    PCM_PTR timesSignalList            <name="Time Signals">;
+    PCM_PTR spectralSignal             <name="Spectral Signal">;
+    PCM_PTR materialSignal             <name="Material Signal">;
+    PCM_PTR startUnitLoadeSignal       <name="Unit Loaded Signal">;
+    PCM_PTR startUnitMainSignal        <name="Unit Main Signal">;
+    PCM_PTR startGoingIntoWaterSignal  <name="Into Water Signal">;
+    PCM_PTR startGoingOutOfWaterSignal <name="Out of Water Signal">;
+    int     unitFlags                  <name="Unit Flags", format=hex>;
+    PCM_PTR signalListStart            <name="Signals Start">;
+    PCM_PTR signalListEnd              <name="Signals End">;
+    int     BSPLeafCount               <name="BSP Leaf Count">;
+    PCM_PTR puzzleInstances            <name="Puzzle Instances">;
+    int     planMarkerCount            <name="Plan Marker Count">;
+    PCM_PTR planMarkerList             <name="Plan Marker List">;
+    int     SFXMarkerCount             <name="SFX Marker Count">;
+    PCM_PTR SFXMarkerList              <name="SFX Marker List">;
+    uint    versionNumber              <name="Version", comment="0x3C20413B in every shipped unit.", format=hex>;
+    PCM_PTR dynamicMusicName           <name="Dynamic Music Name", read=ReadDataString(this.Offset)>;
+    int     streamUnitID               <name="Stream Unit ID">;
+    struct {
+        short  Flags <format=hex>;
+        ushort Sound;
+    } terrainClassAttribute[16]        <name="Terrain Class Attributes">;
+    VEC4SS  TODLighting[3]             <name="Time Of Day Lighting">;
+    VEC4UB  TODBackgroundColor[3]      <name="Time Of Day Background Colors">;
+    VEC4US  TODfogNearFar[2]           <name="Time Of Day Fog">;
+    VEC3SS  TODColorScale              <name="Time of Day Color Scale",      comment="RGB">;
+    VEC2SS  TODFogBounds               <name="Time of Day Fog Bounds",       comment="Far, Near">;
+    FSkip(2); // Reserved
+    VEC4UB  TODBackgroundColor2        <name="Time Of Day Background Color", comment="RGB + Pad">;
+    PCM_PTR razielLightGroup           <name="Raziel Light Group">;
+    PCM_PTR razielSpectralLightGroup   <name="Raziel Spectral Light Group">;
+
+    if (Resolve(terrain.Offset) >= 0) {
+        Here = FTell();
+        FSeek(Resolve(terrain.Offset)); PCM_TERRAIN terrainData <name="Terrain Data">; FSeek(Here);
+    }
+} PCM_LEVEL <read=Str("%s", ReadDataString(this.worldName.Offset))>;
+
+//-------------------------------------------------------------------------------------------------
+
+struct {
+    uint relocationCount <name="Relocation Count">;
+    if (relocationCount > 0) PCM_RELOCATION Relocations[relocationCount];
+    if (FTell() < g_Data) ubyte relocationPadding[g_Data - FTell()] <name="Padding", comment="To a multiple of 512 dwords.">;
+    if (ReadUInt(g_Data + 0xF0) == 0x3C20413B) PCM_LEVEL  Level  <name="Level (Area Unit)">;
+    else                                       PCM_OBJECT Object <name="Object">;
+} PCM <name="Legacy of Kain: Soul Reaver .PCM File">;
+
+//-------------------------------------------------------------------------------------------------

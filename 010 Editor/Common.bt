@@ -3,12 +3,17 @@
 //
 //      File: Common.bt
 //   Authors: Dodylectable
-//   Version: 1.0
+//   Version: 1.3
 //   Purpose: Simplifying tasks on templates by adding known structures to call from here.
 //  Category: Reverse Engineering
 // File Mask: *
 //  ID Bytes: bruh
-//   History: 
+//   History: 1.3 - Made the PString reading methods have edit support.
+//            1.2 - The ToFloat converters now use SNorm / UNorm (Signed ones never reached 1 before lol #skillissue)
+//            1.1 - (u)int24/48 are now improved and follow the template's byte order plus can be edited directly (Including SignExtend helper).
+//                  String / StringV2 / StringV3 renamed to PString32 / PString16 / PString8.
+//                  Alignment helpers - Align, AlignFrom, AlignUp, AlignDown, PaddingTo.
+//                  SNorm / UNorm; Normalized vectors VEC2SSN-VEC4UBN; Packed DEC3N, NORMPACKED3; COLOR_RGB(A) and the other channel orders including float variants.
 //-------------------------------------------------------------------------------------------------
 
 // <name="", comment="", read="", format=hex, hidden=false, optimize=false>;
@@ -23,55 +28,104 @@
 typedef  int64  int64_t; typedef  int32  int32_t; typedef  int16  int16_t; typedef  int8  int8_t;
 typedef uint64 uint64_t; typedef uint32 uint32_t; typedef uint16 uint16_t; typedef uint8 uint8_t;
 
-// Signed 24-bit integer.
-typedef struct { uint Value; } int24 <size=3, read=ReadInt24>;
+//---------------------------------------------------------------------------
 
-string ReadInt24(int24 &V) {
-    local uint Low    = ReadUShort(startof(V));
-    local uint High   = ReadUByte(startof(V) + 2);
-    local  int Result = (High << 16) | Low;
-
-    // Check the 24th bit (0x800000) for the sign.
-    if (Result & 0x800000) { Result |= 0xFF000000; } // Sign extend to fill the 32-bit space.
-    return Str("%d", Result);
-}
-
-// Unsigned 24-bit integer.
-typedef struct { uint Value; } uint24 <size=3, read=ReadUInt24>;
-
-string ReadUInt24(uint24 &V) {
-    local uint Low    = ReadUShort(startof(V));
-    local uint High   = ReadUByte(startof(V) + 2);
-    local uint Result = (High << 16) | Low;
-    
-    return Str("%x", Result);
+// Treats the low bits of Value as a signed number (two's complement) and returns it widened to 64 bits.
+// For any packed signed field: 24/48-bit integers, 10/11-bit normals (DEC3N), 4-bit deltas etc.
+int64 SignExtend(int64 Value, int Bits) {
+    if (Bits <= 0 || Bits >= 64) return Value;
+    Value &= (1L << Bits) - 1;
+    if (Value & (1L << (Bits - 1))) Value -= 1L << Bits;
+    return Value;
 }
 
 //---------------------------------------------------------------------------
 
-// Signed 48-bit integer.
-typedef struct { int64 Value; } int48 <size=6, read=ReadInt48>;
+// 24 and 48-bit integers.
+// 010 Editor doesn't have them so each of these is a tiny struct holding one unpadded bitfield.
+// Bitfields are a real numbers 010 reads in the template's current byte order (LittleEndian() or BigEndian() before the declaration which is exactly like int/short) can be edited in the Template Results and is shown as a plain number beside the struct.
+// Use .Value in expressions (ubyte Data[Header.dataSize.Value];), or the ReadInt24-style functions below which work like ReadInt(pos).
+// Each declaration switches bitfield padding off and points the bit order at the current byte order just for itself then puts the template's own bitfield settings back so it doesn't disturb other bitfields.
+// This is completely different from the original implementation I had before but this is way better / more correct so whatever lol
 
-string ReadInt48(int48 &V) {
-    local uint64 Low    = ReadUInt(startof(V));
-    local uint64 High   = ReadUShort(startof(V) + 4);
-    local  int64 Result = (High << 32) | Low;
-    
-    // Check the 48th bit (0x800000000000) for the sign.
-    if (Result & 0x800000000000L) { Result |= 0xFFFF000000000000L; } // Sign extend to fill the 64-bit space.
-    return Str("%Ld", Result);
+// Unpadded bitfields read right-to-left as Little Endian and Left-To-Right as Big Endian so the direction picks the byte order.
+void BitfieldMatchEndian() {
+    if (IsBigEndian() != IsBitfieldLeftToRight()) {
+        if (IsBigEndian()) BitfieldLeftToRight();
+        else BitfieldRightToLeft();
+    }
 }
+
+void BitfieldRestore(int Padded, int LeftToRight) {
+    if (IsBitfieldLeftToRight() != LeftToRight) {
+        if (LeftToRight) BitfieldLeftToRight();
+        else BitfieldRightToLeft();
+    }
+    if (Padded) BitfieldEnablePadding();
+}
+
+// Signed 24-bit integer.
+typedef struct {
+    local int Padded      <hidden=true> = IsBitfieldPaddingEnabled();
+    local int LeftToRight <hidden=true> = IsBitfieldLeftToRight();
+    BitfieldDisablePadding(); BitfieldMatchEndian();
+    int Value : 24        <hidden=true>;
+    BitfieldRestore(Padded, LeftToRight);
+} int24 <read=Str("%d", SignExtend(this.Value, 24)), write=(this.Value = Atoi(value))>;
+
+// Unsigned 24-bit integer.
+typedef struct {
+    local int Padded      <hidden=true> = IsBitfieldPaddingEnabled();
+    local int LeftToRight <hidden=true> = IsBitfieldLeftToRight();
+    BitfieldDisablePadding(); BitfieldMatchEndian();
+    uint Value : 24       <hidden=true>;
+    BitfieldRestore(Padded, LeftToRight);
+} uint24 <read=Str("%u", this.Value), write=(this.Value = Atoi(value))>;
+
+// Signed 48-bit integer.
+typedef struct {
+    local int Padded      <hidden=true> = IsBitfieldPaddingEnabled();
+    local int LeftToRight <hidden=true> = IsBitfieldLeftToRight();
+    BitfieldDisablePadding(); BitfieldMatchEndian();
+    int64 Value : 48      <hidden=true>;
+    BitfieldRestore(Padded, LeftToRight);
+} int48 <read=Str("%Ld", SignExtend(this.Value, 48)), write=WriteInt48Field>;
 
 // Unsigned 48-bit integer.
-typedef struct { uint64 Value; } uint48 <size=6, read=ReadUInt48>;
+typedef struct {
+    local int Padded      <hidden=true> = IsBitfieldPaddingEnabled();
+    local int LeftToRight <hidden=true> = IsBitfieldLeftToRight();
+    BitfieldDisablePadding(); BitfieldMatchEndian();
+    uint64 Value : 48     <hidden=true>;
+    BitfieldRestore(Padded, LeftToRight);
+} uint48 <read=Str("%Lu", this.Value), write=WriteUInt48Field>;
 
-string ReadUInt48(uint48 &V) {
-    local uint64 Low    = ReadUInt(startof(V));
-    local uint64 High   = ReadUShort(startof(V) + 4);
-    local uint64 Result = (High << 32) | Low;
+// Atoi stops at 32 bits so the 48 bit types parse with SScanf instead.
+void WriteInt48Field(int48 &V, string S)   { local  int64 N = 0; SScanf(S, "%Ld", N); V.Value = N; }
+void WriteUInt48Field(uint48 &V, string S) { local uint64 N = 0; SScanf(S, "%Lu", N); V.Value = N; }
 
-    return Str("%Lu", Result);
+//---------------------------------------------------------------------------
+
+// Read 24 and 48-bit integers at any position without declaring a variable like ReadInt(Position).
+// They follow the current byte order which is the same as the native Read functions.
+uint ReadUInt24(int64 Position) {
+    if (IsBigEndian()) return (ReadUByte(Position) << 16) | (ReadUByte(Position + 1) << 8) | ReadUByte(Position + 2);
+    return ReadUByte(Position) | (ReadUByte(Position + 1) << 8) | (ReadUByte(Position + 2) << 16);
 }
+
+int ReadInt24(int64 Position) { return (int)SignExtend(ReadUInt24(Position), 24); }
+
+uint64 ReadUInt48(int64 Position) {
+    local uint64 Result = 0;
+    local int    i;
+    for (i = 0; i < 6; i++) {
+        if (IsBigEndian()) Result = (Result << 8) | ReadUByte(Position + i);
+        else               Result |= ((uint64)ReadUByte(Position + i)) << (8 * i);
+    }
+    return Result;
+}
+
+int64 ReadInt48(int64 Position) { return SignExtend(ReadUInt48(Position), 48); }
 
 //-------------------------------------------------------------------------------------------------
 
@@ -79,23 +133,105 @@ string ReadUInt48(uint48 &V) {
 // TEXT STUFF
 //------------
 
-// An integer length-prefixed string.
+// Length-prefixed Pascal strings named after the size of their length field instead of the old String/StringV2/StringV3 (That was a bad idea).
+// The length counts bytes and doesn't include a terminator, An empty string has no actualString member so templates that show one in a read= should go through the struct's own display or check exists(x.actualString).
+
+// UPDATE: The text can now be edited beside the struct which also updates Length and resizes the file when the new text is longer or shorter.
+// Press F5 after a resize. Only this string's own Length is fixed; Offsets, sizes and padding stored elsewhere in the file are not.
+// NOTE: Doesn't support null terminated strings for now (The terminator gets dropped from the text field)
+
+// A string with a 32-bit length.
 typedef struct {
     uint Length;
-    char ActualString[Length] <name="Actual String">;
-} String <read=Str("%s", Length > 0 ? ActualString : "")>;
+    if (Length > 0) char actualString[Length] <name="Actual String">;
+} PString32 <read=(exists(this.actualString) ? this.actualString : ""), write=WritePString32, optimize=false>;
 
-// A short length-prefixed string.
+// A string with a 16-bit length.
 typedef struct {
     ushort Length;
-    char   ActualString[Length] <name="Actual String">;
-} StringV2 <read=Str("%s", Length > 0 ? ActualString : "")>;
+    if (Length > 0) char actualString[Length] <name="Actual String">;
+} PString16 <read=(exists(this.actualString) ? this.actualString : ""), write=WritePString16, optimize=false>;
 
-// A byte length-prefixed string.
+// A string with an 8-bit length.
 typedef struct {
     ubyte Length;
-    char  ActualString[Length] <name="Actual String">;
-} StringV3 <read=Str("%s", Length > 0 ? ActualString : "")>;
+    if (Length > 0) char actualString[Length] <name="Actual String">;
+} PString8 <read=(exists(this.actualString) ? this.actualString : ""), write=WritePString8, optimize=false>;
+
+// Refuses text that is too long for the length field which would wrap around and corrupt the file and we don't want that.
+int PStringFits(string Str, int maxLength) {
+    if (Strlen(Str) <= maxLength) return true;
+    MessageBox(idOk, "PString Replacement", "The text is %d bytes long but this string can only hold %d.", Strlen(Str), maxLength);
+    return false;
+}
+
+// Resize the text at Position from oldSize to newSize bytes then write the string over it.
+void PStringReplace(int64 Position, int64 oldSize, int64 newSize, string Str) {
+    if (newSize > oldSize)  InsertBytes(Position + oldSize, newSize - oldSize);
+    if (newSize < oldSize)  DeleteBytes(Position + newSize, oldSize - newSize);
+    if (newSize > 0)        WriteBytes(Str, Position, (int)newSize);
+    if (newSize != oldSize) MessageBox(idOk, "PString Replacement", "String written, Manually rerun the template to reflect the new change.");
+}
+
+void WritePString32(PString32 &V, string Str) {
+    local int64 oldSize  = V.Length;
+    local int64 Position = startof(V) + sizeof(uint);
+    V.Length = (uint)Strlen(Str);
+    PStringReplace(Position, oldSize, Strlen(Str), Str);
+}
+
+void WritePString16(PString16 &V, string Str) {
+    if (!PStringFits(Str, 65535)) return;
+    local int64 oldSize  = V.Length;
+    local int64 Position = startof(V) + sizeof(ushort);
+    V.Length = (ushort)Strlen(Str);
+    PStringReplace(Position, oldSize, Strlen(Str), Str);
+}
+
+void WritePString8(PString8 &V, string Str) {
+    if (!PStringFits(Str, 255)) return;
+    local int64 oldSize  = V.Length;
+    local int64 Position = startof(V) + sizeof(ubyte);
+    V.Length = (ubyte)Strlen(Str);
+    PStringReplace(Position, oldSize, Strlen(Str), Str);
+}
+
+//-------------------------------------------------------------------------------------------------
+
+//-----------
+// ALIGNMENT
+//-----------
+
+// Every helper takes the alignment as a plain byte count (2, 4, 16, 2048, 0x1000, etc.).
+// It doesn't have to be a power of two; 0 or 1 means "No Alignment" basically.
+
+// Rounds Value up to the next multiple of Alignment (An offset, size or count; Doesn't move the cursor).
+int64 AlignUp(int64 Value, int64 Alignment) {
+    if (Alignment <= 1) return Value;
+    local int64 Remainder = Value % Alignment;
+    return Remainder ? Value + (Alignment - Remainder) : Value;
+}
+
+// Rounds Value down to the previous multiple of Alignment.
+int64 AlignDown(int64 Value, int64 Alignment) {
+    if (Alignment <= 1) return Value;
+    return Value - Value % Alignment;
+}
+
+// Number of padding bytes from Value up to the next multiple of Alignment (0 when it's already aligned).
+// For padding a template should show: if (PaddingTo(FTell(), 16)) ubyte Padding[PaddingTo(FTell(), 16)];
+int64 PaddingTo(int64 Value, int64 Alignment) { return AlignUp(Value, Alignment) - Value; }
+
+// Skips the cursor forward so its distance from Base is a multiple of Alignment for formats that align relative to a chunk or section start rather than to the file.
+// Stops at the end of the file instead of failing past it.
+void AlignFrom(int64 Base, int64 Alignment) {
+    local int64 Target = Base + AlignUp(FTell() - Base, Alignment);
+    if (Target > FileSize()) Target = FileSize();
+    FSeek(Target);
+}
+
+// Skips the cursor forward to the next file offset that is a multiple of Alignment: Align(4), Align(16), Align(2048).
+void Align(int64 Alignment) { AlignFrom(0, Alignment); }
 
 //-------------------------------------------------------------------------------------------------
 
@@ -103,17 +239,40 @@ typedef struct {
 // CONVERSIONS
 //-------------
 
+// How a stored integer becomes a float is obviously up to the game engine that reads it (Its vertex format, shader or CPU code) so check that first before picking one of these.
+// SNORM and UNORM are the modern graphics API rules. These two aren't the same thing and need their own math (duh):
+//   - Unsigned bytes holding a -1 -> 1 range: (X * 2 / 255 - 1), ((X - 128) / 127), etc.
+//   - A game's own scale: / 32768, * 180 / 32768 for angles, A bounding box scale and bias, etc.
+
+// The low bits of Value as a signed-normalized number (SNORM) in -1 -> 1: max(value / (2 ^ (bits-1) - 1), -1)
+// 0 is exactly 0, The highest code is exactly 1 and the two lowest codes (-127 and -128, -32767 and -32768, etc.) are both exactly -1.
+// OpenGL before 4.2 could use (2 * value + 1) / (2 ^ bits - 1) for vertices instead, That one has no exact 0.
+double SNorm(int64 Value, int Bits) {
+    local int64 V   = SignExtend(Value, Bits);
+    local int64 Max = (1L << (Bits - 1)) - 1;
+    if (V < -Max) return -1.0;
+    return (double)V / (double)Max;
+}
+
+// The low bits of Value as an unsigned-normalized number (UNORM) in 0 -> 1: value / (2 ^ bits - 1).
+double UNorm(int64 Value, int Bits) {
+    local int64 Max = (1L << Bits) - 1;
+    return (double)(Value & Max) / (double)Max;
+}
+
+//---------------------------------------------------------------------------
+
 // Convert signed byte to float.
 string SByteToFloat(byte F) {
     string Str;
-    SPrintf(Str, "%lg", F / 128.0);
+    SPrintf(Str, "%lg", SNorm(F, 8));
     return Str;
 };
 
 // Convert unsigned byte to float.
 string UByteToFloat(ubyte F) {
     string Str;
-    SPrintf(Str, "%lg", F / 255.0);
+    SPrintf(Str, "%lg", UNorm(F, 8));
     return Str;
 };
 
@@ -122,14 +281,14 @@ string UByteToFloat(ubyte F) {
 // Convert signed short to float.
 string SShortToFloat(short F) {
     string Str;
-    SPrintf(Str, "%lg", F / 32768.0);
+    SPrintf(Str, "%lg", SNorm(F, 16));
     return Str;
 };
 
 // Convert unsigned short to float.
 string UShortToFloat(ushort F) {
     string Str;
-    SPrintf(Str, "%lg", F / 65535.0);
+    SPrintf(Str, "%lg", UNorm(F, 16));
     return Str;
 };
 
@@ -138,14 +297,14 @@ string UShortToFloat(ushort F) {
 // Convert signed integer to float.
 string SIntToFloat(int F) {
     string Str;
-    SPrintf(Str, "%lg", F / 2147483647.0);
+    SPrintf(Str, "%lg", SNorm(F, 32));
     return Str;
 };
 
 // Convert unsigned integer to float.
 string UIntToFloat(uint F) {
     string Str;
-    SPrintf(Str, "%lg", F / 4294967295.0);
+    SPrintf(Str, "%lg", UNorm(F, 32));
     return Str;
 };
 
@@ -280,6 +439,16 @@ typedef struct {
 // BYTES
 //-------
 
+// A vector of two signed bytes.
+typedef struct {
+    byte X, Y;
+} VEC2SB <read=Str("(X: %d | Y: %d)", this.X, this.Y)>;
+
+// A vector of two unsigned bytes.
+typedef struct {
+    ubyte X, Y;
+} VEC2UB <read=Str("(X: %u | Y: %u)", this.X, this.Y)>;
+
 // A vector of three signed bytes.
 typedef struct {
     byte X, Y, Z;
@@ -299,5 +468,132 @@ typedef struct {
 typedef struct {
     ubyte X, Y, Z, W;
 } VEC4UB <read=Str("(X: %u | Y: %u | Z: %u | W: %u)", this.X, this.Y, this.Z, this.W)>;
+
+//-------------------------------------------------------------------------------------------------
+
+//--------------------
+// NORMALIZED VECTORS
+//--------------------
+
+// Same bytes and members as the VECtor types above but shown as normalized floats (SNorm / UNorm) instead of raw integers.
+// For any attribute the game reads as SNORM / UNORM (Normals, Tangents, UVs, Weights, etc.) and not for every vector that just happens to be a normal.
+// Unsigned bytes holding a -1 -> 1 normal aren't UNORM data, Keep those as raw integers with the game's formula in the comment.
+
+// Signed shorts (Normalized to -1 -> 1)
+typedef struct {
+    short X, Y;
+} VEC2SSN <read=Str("(X: %f | Y: %f)", SNorm(this.X, 16), SNorm(this.Y, 16))>;
+
+typedef struct {
+    short X, Y, Z;
+} VEC3SSN <read=Str("(X: %f | Y: %f | Z: %f)", SNorm(this.X, 16), SNorm(this.Y, 16), SNorm(this.Z, 16))>;
+
+typedef struct {
+    short X, Y, Z, W;
+} VEC4SSN <read=Str("(X: %f | Y: %f | Z: %f | W: %f)", SNorm(this.X, 16), SNorm(this.Y, 16), SNorm(this.Z, 16), SNorm(this.W, 16))>;
+
+//-------------------------------------
+
+// Unsigned shorts. (Normalized to 0 -> 1)
+typedef struct {
+    ushort X, Y;
+} VEC2USN <read=Str("(X: %f | Y: %f)", UNorm(this.X, 16), UNorm(this.Y, 16))>;
+
+typedef struct {
+    ushort X, Y, Z;
+} VEC3USN <read=Str("(X: %f | Y: %f | Z: %f)", UNorm(this.X, 16), UNorm(this.Y, 16), UNorm(this.Z, 16))>;
+
+typedef struct {
+    ushort X, Y, Z, W;
+} VEC4USN <read=Str("(X: %f | Y: %f | Z: %f | W: %f)", UNorm(this.X, 16), UNorm(this.Y, 16), UNorm(this.Z, 16), UNorm(this.W, 16))>;
+
+//-------------------------------------
+
+// Signed bytes. (Normalized to -1 -> 1)
+typedef struct {
+    byte X, Y;
+} VEC2SBN <read=Str("(X: %f | Y: %f)", SNorm(this.X, 8), SNorm(this.Y, 8))>;
+
+typedef struct {
+    byte X, Y, Z;
+} VEC3SBN <read=Str("(X: %f | Y: %f | Z: %f)", SNorm(this.X, 8), SNorm(this.Y, 8), SNorm(this.Z, 8))>;
+
+typedef struct {
+    byte X, Y, Z, W;
+} VEC4SBN <read=Str("(X: %f | Y: %f | Z: %f | W: %f)", SNorm(this.X, 8), SNorm(this.Y, 8), SNorm(this.Z, 8), SNorm(this.W, 8))>;
+
+//-------------------------------------
+
+// Unsigned bytes. (Normalized to 0 -> 1)
+typedef struct {
+    ubyte X, Y;
+} VEC2UBN <read=Str("(X: %f | Y: %f)", UNorm(this.X, 8), UNorm(this.Y, 8))>;
+
+typedef struct {
+    ubyte X, Y, Z;
+} VEC3UBN <read=Str("(X: %f | Y: %f | Z: %f)", UNorm(this.X, 8), UNorm(this.Y, 8), UNorm(this.Z, 8))>;
+
+typedef struct {
+    ubyte X, Y, Z, W;
+} VEC4UBN <read=Str("(X: %f | Y: %f | Z: %f | W: %f)", UNorm(this.X, 8), UNorm(this.Y, 8), UNorm(this.Z, 8), UNorm(this.W, 8))>;
+
+//---------------------------------------------------------------------------
+
+//----------------
+// PACKED VECTORS
+//----------------
+
+// One 32-bit word holding a whole vector shown like VEC3F.
+// Declared as a plain uint32 and not bitfields so the word reads in the template's byte order and X is always the low bits (Bitfield order flips with the endianness).
+// Pull lanes out in code with SNorm(word >> shift, bits).
+
+// Xbox 360 D3DDECLTYPE_DEC3N: X: bits 0-9 | Y: bits 10-19 | Z: bits 20-29 (All signed, / 511) and W: bits 30-31 (Signed 2-bit integer which is often a bitangent sign).
+typedef uint32 DEC3N <read=Str("(X: %f | Y: %f | Z: %f | W: %d)", SNorm(this, 10), SNorm(this >> 10, 10), SNorm(this >> 20, 10), (int)SignExtend(this >> 30, 2))>;
+
+// Original Xbox D3DVSDT_NORMPACKED3: X: bits 0-10 | Y: bits 11-21 (Signed, / 1023) | Z: bits 22-31 (Signed, / 511).
+typedef uint32 NORMPACKED3 <read=Str("(X: %f | Y: %f | Z: %f)", SNorm(this, 11), SNorm(this >> 11, 11), SNorm(this >> 22, 10))>;
+
+//-------------------------------------------------------------------------------------------------
+
+//--------
+// COLORS
+//--------
+
+// The same bytes as VEC3UB / VEC4UB / VEC3F / VEC4F with the channels named in the order they are stored.
+// Each one shows a #RRGGBB(AA) hex code (Always in R, G, B, A order regardless of the order they're stored as) and the channels.
+// D3DCOLOR is BGRA in a Little Endian file and ARGB in a Big Endian (Xbox 360 / PS3) one.
+
+typedef struct {
+    ubyte R, G, B;
+} COLOR_RGB <read=Str("#%02X%02X%02X (R: %u | G: %u | B: %u)", this.R, this.G, this.B, this.R, this.G, this.B)>;
+
+typedef struct {
+    ubyte B, G, R;
+} COLOR_BGR <read=Str("#%02X%02X%02X (R: %u | G: %u | B: %u)", this.R, this.G, this.B, this.R, this.G, this.B)>;
+
+typedef struct {
+    ubyte R, G, B, A;
+} COLOR_RGBA <read=Str("#%02X%02X%02X%02X (R: %u | G: %u | B: %u | A: %u)", this.R, this.G, this.B, this.A, this.R, this.G, this.B, this.A)>;
+
+typedef struct {
+    ubyte B, G, R, A;
+} COLOR_BGRA <read=Str("#%02X%02X%02X%02X (R: %u | G: %u | B: %u | A: %u)", this.R, this.G, this.B, this.A, this.R, this.G, this.B, this.A)>;
+
+typedef struct {
+    ubyte A, R, G, B;
+} COLOR_ARGB <read=Str("#%02X%02X%02X%02X (R: %u | G: %u | B: %u | A: %u)", this.R, this.G, this.B, this.A, this.R, this.G, this.B, this.A)>;
+
+typedef struct {
+    ubyte A, B, G, R;
+} COLOR_ABGR <read=Str("#%02X%02X%02X%02X (R: %u | G: %u | B: %u | A: %u)", this.R, this.G, this.B, this.A, this.R, this.G, this.B, this.A)>;
+
+// Float colors (Usually 0 -> 1 but can go higher for HDR, which is like the whole point of HDR lol).
+typedef struct {
+    float R, G, B;
+} COLOR_RGBF <read=Str("(R: %f | G: %f | B: %f)", this.R, this.G, this.B)>;
+
+typedef struct {
+    float R, G, B, A;
+} COLOR_RGBAF <read=Str("(R: %f | G: %f | B: %f | A: %f)", this.R, this.G, this.B, this.A)>;
 
 //-------------------------------------------------------------------------------------------------

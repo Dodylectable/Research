@@ -1,0 +1,45 @@
+//----------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: TRL.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Reverse engineering the Tomb Raider IV-V Remastered's lip sync tracks
+//  Category: Animations
+// File Mask: *.TRL
+//  ID Bytes:
+//   History:
+//----------------------------------------------------------------------------------
+
+// ITEM\<HEAD>_<audio track>.TRL
+// When a cutscene audio track starts the game loads one per head on screen (Lara's is always LARA_HEAD_<track> regardless of outfit used)
+// And it replaces that head's idle animation, Without a file the idle keeps playing.
+
+// It's the animation block of the head's skin rig on its own: Local 3x4 matrices for each of the head's animated joints. (Frame major)
+// The joint count isn't stored; It's the head's animBoneCount. (40 for most heads; HANGMAN_HEAD has 7)
+
+//----------------------------------------------------------------------------------
+
+LittleEndian();
+#include "../Common.bt"
+
+// Set this to the head's Rig.animBoneCount.
+const uint animBoneCount <hidden=true> = 40;
+
+typedef struct {
+    float RXX; float RXY; float RXZ; float TX <name="Translation X">;
+    float RYX; float RYY; float RYZ; float TY <name="Translation Y">;
+    float RZX; float RZY; float RZZ; float TZ <name="Translation Z">;
+} TRL_MATRIX <read=Str("T=(%.2f, %.2f, %.2f)", this.TX, this.TY, this.TZ)>;
+
+typedef struct { TRL_MATRIX Joint[animBoneCount] <name="Animated Joint", comment="Local">; } TRL_FRAME;
+
+//----------------------------------------------------------------------------------
+
+struct {
+    ushort    frameCount         <name="Frame Count">;
+    ushort    frameStart         <name="Start Frame", comment="Cutscene frame the track begins on (GetJoints subtracts it)">;
+    TRL_FRAME Frames[frameCount] <name="Frames", optimize=false>;
+} TRL <name="Tomb Raider IV-V Remastered .TRL Lip Sync">;
+
+//----------------------------------------------------------------------------------
