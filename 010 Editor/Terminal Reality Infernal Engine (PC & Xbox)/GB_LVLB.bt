@@ -1,0 +1,107 @@
+//---------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: GB_LVLB.bt
+//   Authors: Dodylectable
+//   Version: 1.1
+//   Purpose: The Walking Dead: Survival Instinct level placements (version 1)
+//  Category: Levels
+// File Mask: *.lvlb
+//  ID Bytes: 01 00 00 00
+//   History:
+//-----------------------------------------------------------------------------------
+//
+// Stored in (world\<level>.lvlb): The actors placed on top of sets\<level>.bst, the binary form of the text .lvl of
+// Ghostbusters and Silent Hill.
+
+// The class table lists each actor class with its properties in the order the actors store them; classes and properties go by a hash of their name: h = h * 128 + (h >> 25) + c * 131073 over the letters and digits in lower case.
+// Class names come from the text levels; The property hashes aren't matched to names.
+
+// Property types 11 and 12 are model paths (.smf: models\<path>.smb, .dfm: skeletal\<path>.bfm). Every class starts with the same ten properties, 116 bytes; The others are left as bytes up to the marker that ends the actor.
+// The rotation matrix is Ry(heading) x Rx(pitch) x Rz(bank), as in Ghostbusters. Positions are in feet, Y up.
+
+LittleEndian();
+#include "../Common.bt"
+
+local int i <hidden=true>;
+
+typedef enum <uint> {
+    CBarrier                 = 0x2B245C45,
+    CCarEffects              = 0xA3D547D8,
+    CEmitter                 = 0x3426092A,
+    CLiteBulb                = 0xFC489E76,
+    CProp                    = 0xAE09342F,
+    CSign                    = 0x2662F0E9,
+    CSoundEmitter            = 0x205C6DA6,
+    CTrash                   = 0x486719B8,
+    CTrigger                 = 0x2AD3020C,
+    CVolLite                 = 0x7A29F2A8,
+    CWayPoint                = 0x7070E317,
+    CNPC                     = 0x7D41D15A,
+    CCameraPathActor         = 0x3B0EC7B5,
+    CPathPoint               = 0x94984869,
+    CPhysicsObject           = 0xF60CCC4B,
+    CCinematicSkeletonModel  = 0x4FD7C59D,
+    CCurtain                 = 0x389A635D,
+    CUniversalJointActor     = 0xECBC5ED0,
+    CMirrorGizmo             = 0x5425D25C,
+    CWaterActorGen3          = 0x18567F7B,
+    CAniModel                = 0x1E3371B5,
+    CHingeActor              = 0x6683FCCA,
+    CSpinner                 = 0xA394BFBF,
+    CConbelt                 = 0xF906E034
+} LVLB_CLASS_NAME;
+
+typedef struct {
+    uint nameHash <name="Name Hash", format=hex>;
+    uint Type;
+} LVLB_PROPERTY <read=Str("0x%08X | type %u", this.nameHash, this.Type)>;
+
+typedef struct {
+    LVLB_CLASS_NAME Class <format=hex>;
+    uint   Version;
+    ushort propertyCount <name="Property Count">;
+    if (propertyCount > 0) LVLB_PROPERTY Properties[propertyCount];
+} LVLB_CLASS <optimize=false, read=LVLBClassRead>;
+
+string LVLBClassRead(LVLB_CLASS &C) {
+    local string Name = EnumToString(C.Class);
+    if (Name == "") Name = Str("0x%08X", (uint)C.Class);
+    return Str("%s | %u properties", Name, C.propertyCount);
+}
+
+typedef struct {
+    char Name[32];
+    LVLB_CLASS_NAME Class <format=hex>;
+} LVLB_ACTOR_NAME <read=Str("%s | %s", this.Name, EnumToString(this.Class))>;
+
+typedef struct {
+    char  Marker[4]   <comment="RTCA">;
+    char  Name[32];
+    ubyte unknownA[8] <name="Unknown A">;
+    VEC3F Position;
+    float Pitch   <comment="Radians">;
+    float Heading <comment="Radians">;
+    float Bank    <comment="Radians">;
+    ubyte unknownB[52] <name="Unknown B", comment="The rest of the ten properties every class has; untraced">;
+    local int64 End <hidden=true> = FindFirst("RTCA", true, false, 0, 0.0, 1, FTell());
+    if (End > FTell()) ubyte Properties[End - FTell()] <comment="The class's other properties, in its order">;
+    char  endMarker[4] <name="End Marker", comment="RTCA">;
+} LVLB_ACTOR <optimize=false, read=Str("%s at (%g, %g, %g)", this.Name, this.Position.X, this.Position.Y, this.Position.Z)>;
+
+struct {
+    uint Version <comment="1">;
+    char setFile[64] <name="Set File">;
+    local int64 Table <hidden=true> = FindFirst("PTCA", true, false, 0, 0.0, 1, FTell());
+    if (Table > FTell()) ubyte levelProperties[Table - FTell()] <name="Level Properties">;
+    char Marker[4] <comment="PTCA">;
+    uint classCount <name="Class Count">;
+    if (classCount > 0) LVLB_CLASS Classes[classCount];
+    char endMarker[4] <name="End Marker", comment="PTCA">;
+    uint actorCount <name="Actor Count">;
+    if (actorCount > 0) {
+        LVLB_ACTOR_NAME Names[actorCount];
+        LVLB_ACTOR Actors[actorCount];
+    }
+    if (FTell() < FileSize()) ubyte actorGroups[FileSize() - FTell()] <name="Actor Groups", comment="Not decoded">;
+} LVLB <name="Terminal Reality Infernal Engine .LVLB Level Placements">;

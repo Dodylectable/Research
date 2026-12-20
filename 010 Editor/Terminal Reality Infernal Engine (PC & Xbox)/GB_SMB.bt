@@ -1,0 +1,102 @@
+//---------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: GB_SMB.bt
+//   Authors: Dodylectable
+//   Version: 1.1
+//   Purpose: Ghostbusters: The Video Game Remastered static models (version 19), and
+//            Silent Hill: Book of Memories (PS Vita) and The Walking Dead: Survival Instinct (versions 19 with material 487, and 21)
+//  Category: Models
+// File Mask: *.smb
+//  ID Bytes: 13 00 00 00 9E 01 00 00 02 00 00 00 09 00 00 00 06 00 00 00 | 13 00 00 00 E7 01 00 00 | 15 00 00 00 FD 01 00 00
+//   History:
+//-----------------------------------------------------------------------------------
+//
+// Static meshes are stored in (models\<name>.smb) and levels place them through (world\<level>.lvl) ("modelInstance = <name>.smf").
+
+// BR2's SMB format but bigger:
+// Five versions (model 19, material 414, mesh 2, render packet 9, collision 6)
+// A dependency list, 48-byte part names, gen3 materials, collision meshes with AF's tree, nodes (named empties), the model bounds, mesh headers, then the per-part animation, padding to 16 and the geometry mesh after mesh.
+
+// Parts are counted meshes first then collision meshes, then nodes. Parents and frames are stored only when there is more than one frame or any node.
+// A frame holds a (W, X, Y, Z) rotation and a translation per part in MODEL space (A child part carries the same transform as its parent); Mesh vertices are in the part's own space.
+// Unused name bytes are 0xCD.
+
+// Silent Hill (19, 487, 2, 9, 7): tree version 4, geometry padded to 4 per mesh. The Walking Dead (21, 509, 2, 10, 8): A link count after the frame rate and the links before the materials, tree version 5.
+
+LittleEndian();
+#include "../Common.bt"
+#include "GB_Shared.bt"
+
+local int i <hidden=true>;
+
+typedef struct {
+    char Name[48];
+    uint Version <comment="6, 7, 8">;
+    uint Surface <comment="Whole-mesh surface class">;
+    uint vertexCount   <name="Vertex Count">;
+    uint triangleCount <name="Triangle Count">;
+    if (vertexCount > 0)   VEC3F Vertices[vertexCount];
+    if (triangleCount > 0) {
+        VEC3US Triangles[triangleCount];
+        ubyte  triangleFlags[triangleCount] <name="Triangle Flags">;
+    }
+    if (vertexCount > 0 && triangleCount > 0) GB_BVT Tree;
+} GB_SMB_COLLISION <optimize=false, read=Str("%s | %u verts | %u tris", this.Name, this.vertexCount, this.triangleCount)>;
+
+typedef struct { char Name[48]; } GB_SMB_NODE <read=this.Name>;
+
+typedef struct {
+    char  Name[48];
+    uint  Material;
+    uint  Version <comment="2">;
+    VEC3F Minimum;
+    VEC3F Maximum;
+    GB_RENDER_PACKET Packet;
+} GB_SMB_MESH <read=Str("%s | material %u | %u verts", this.Name, this.Material, this.Packet.vertexCount)>;
+
+typedef struct {
+    VEC4F Rotation <comment="(W, X, Y, Z)">;
+    VEC3F Position;
+} GB_SMB_TRANSFORM;
+
+typedef struct (int Count) { GB_SMB_TRANSFORM Parts[Count]; } GB_SMB_FRAME;
+
+struct {
+    struct {
+        uint Version <comment="19; 21 The Walking Dead">;
+        uint materialVersion     <name="Material Version", comment="414, 487, 509">;
+        GBMaterialVersion = materialVersion;
+        uint meshVersion         <name="Mesh Version", comment="2">;
+        uint renderPacketVersion <name="Render Packet Version", comment="9, 9, 10">;
+        uint collisionVersion    <name="Collision Version", comment="6, 7, 8">;
+        GB_DEPENDENCY_LIST Dependencies;
+        uint  meshCount      <name="Mesh Count">;
+        uint  collisionCount <name="Collision Count">;
+        uint  nodeCount      <name="Node Count">;
+        uint  materialCount  <name="Material Count">;
+        uint  frameCount     <name="Frame Count">;
+        float frameRate      <name="Frame Rate", comment="Usually 30">;
+        if (Version == 21) uint linkCount <name="Link Count">;
+    } Header;
+
+    if (exists(Header.linkCount)) {
+        if (Header.linkCount > 0) GB_LINK Links[Header.linkCount];
+    }
+
+    for (i = 0; i < Header.materialCount; i++) GB_MODEL_MATERIAL Material;
+    if (Header.collisionCount > 0) GB_SMB_COLLISION Collisions[Header.collisionCount];
+    if (Header.nodeCount > 0)      GB_SMB_NODE Nodes[Header.nodeCount];
+    VEC3F Minimum <comment="Model bounds">;
+    VEC3F Maximum;
+    if (Header.meshCount > 0) GB_SMB_MESH Meshes[Header.meshCount] <optimize=false>;
+
+    local uint partCount <hidden=true> = Header.meshCount + Header.collisionCount + Header.nodeCount;
+    if (Header.frameCount > 1 || Header.nodeCount > 0) {
+        ushort Parents[partCount] <comment="0xFFFF = none">;
+        GB_SMB_FRAME Frames(partCount)[Header.frameCount];
+    }
+    if (PaddingTo(FTell(), 16) > 0) ubyte Padding[PaddingTo(FTell(), 16)];
+
+    for (i = 0; i < Header.meshCount; i++) GB_GEOMETRY Geometry(Meshes[i].Packet);
+} SMB <name="Terminal Reality Infernal Engine .SMB Static Mesh">;

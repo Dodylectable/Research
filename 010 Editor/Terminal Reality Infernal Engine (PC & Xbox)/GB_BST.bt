@@ -1,0 +1,398 @@
+//---------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: GB_BST.bt
+//   Authors: Dodylectable
+//   Version: 1.2
+//   Purpose: Ghostbusters: The Video Game Remastered levels (version 127), and
+//            Silent Hill: Book of Memories (PS Vita) and The Walking Dead: Survival Instinct (versions 152 and 157)
+//  Category: Levels
+// File Mask: *.bst
+//  ID Bytes: 7F 00 00 00 07 00 00 00 9E 01 00 00 02 00 00 00 | 98 00 00 00 08 00 00 00 | 9D 00 00 00 08 00 00 00
+//   History:
+//-----------------------------------------------------------------------------------
+//
+// Stored in (sets\<level>.bst): The level's static world (sky, materials, sectors of world-space render meshes with baked lighting).
+// Actors and props are placed by the text file (world\<level>.lvl).
+
+// After the sectors come lights (760-byte light properties each), portals, 280-byte records, breakables, extra meshes, BSP nodes and navigation data (version 62).
+// This template leaves that part as bytes: The geometry is reached through each sector's chunk offset instead.
+
+// Sector chunks follow one another to the end of the file.
+// Each holds its meshes' geometry (as in the models, no padding between meshes), padding to 32 from the file start then the sector's lightmap pages as raw BGRA pixels (The same images ship as art\lightmap\<level>\*.tex).
+// Geometry is in world space (feet, Y up). Lit meshes carry a lightmap UV (slot 12) and a vertex color; The others carry four colors (slot 11 the vertex color, slots 19-21 baked light).
+
+// LATER VERSIONS
+// Silent Hill 152: its 31 levels hold 8 meshes between them: The worlds are put together from models. One texture page per sector.
+// The Walking Dead 157: Sectors have a second list of meshes after their records (the ground is there), Meshes can repeat:
+// One with flag 0x20000 has no geometry, Only the index of a placement and the placement names one of the repeated meshes stored after the sectors.
+// World position = rotation (rows, times a column vector) x (scale x vertex) + position.
+// A placement on a sector's edge is listed by each sector it reaches into.
+// Flag 0x8000: A header but no vertices.
+// No shipped terrain patch has its own vertices.
+// Texture pages are aligned to 128 from the chunk's start and have their .tex header's format: half floats in The Walking Dead (Linear).
+
+// Set DecodeVertices to true to see every vertex's attributes; A level holds hundreds of thousands of vertices so it's off by default.
+
+LittleEndian();
+#include "../Common.bt"
+#include "GB_Shared.bt"
+
+local  int i              <hidden=true>;
+local  int j              <hidden=true>;
+local  int DecodeVertices <hidden=true> = false;
+local uint BSTVersion     <hidden=true> = 127;
+
+//---------------------------------------------------------------------------
+// Sky
+//---------------------------------------------------------------------------
+
+typedef enum <uint> {
+    SKY_NONE      = 0,
+    SKY_DOME      = 1,
+    SKY_BILLBOARD = 2,
+    SKY_CLOUD     = 3,
+    SKY_STARS     = 4,
+    SKY_MODEL     = 5
+} GB_SKY_TYPE;
+
+typedef struct {
+    GB_SKY_TYPE Type;
+    if (Type != SKY_NONE) {
+        char  Texture[64];
+        ubyte Unknown[256] <comment="Untraced">;
+        uint  unknownA <name="Unknown A">;
+        uint  unknownB <name="Unknown B">;
+        switch (Type) {
+            case SKY_DOME:
+                ubyte domeData[12]  <name="Dome Data">;
+                char  Model[128];
+                ubyte domeData2[24] <name="Dome Data 2">;
+                break;
+            case SKY_BILLBOARD: ubyte Data[60]; break;
+            case SKY_CLOUD:     ubyte Data[64]; break;
+            case SKY_STARS:     ubyte Data[4];  break;
+            case SKY_MODEL:
+                char  Model[128];
+                ubyte Data[52];
+                break;
+        }
+    }
+} GB_BST_SKY_LAYER <optimize=false, read=GBSkyLayerRead>;
+
+string GBSkyLayerRead(GB_BST_SKY_LAYER &L) {
+    if (L.Type == SKY_NONE) return "(empty)";
+    if (exists(L.Model)) return Str("%s | %s | %s", EnumToString(L.Type), L.Texture, L.Model);
+    return Str("%s | %s", EnumToString(L.Type), L.Texture);
+}
+
+//---------------------------------------------------------------------------
+// Sectors
+//---------------------------------------------------------------------------
+
+typedef struct {
+    uint Unknown[2] <comment="Rewritten on load">;
+    char Path[64] <comment="lightmap\\<level>\\<sector>_<0-2>.tga; the game loads art\\lightmap\\...\\.tex">;
+    uint Format <comment="The image's .tex header from here on (see GB_TEX.bt)">;
+    uint Width;
+    uint Height;
+    uint Flags;
+    uint mipCount <name="Mip Count">;
+    uint unknown5 <name="Unknown 5">;
+    uint unknown6 <name="Unknown 6">;
+} GB_BST_LIGHTMAP <read=this.Path>;
+
+typedef struct {
+    ushort Material;
+    char   Name[32];
+    uint   Flags <format=hex, comment="0x20000: no geometry, a placement of a repeated mesh (The Walking Dead); 0x8000: no vertices (later versions)">;
+    uint   Lighting <comment="0-6, untraced">;
+    if (BSTVersion == 157) ushort Unknown;
+    if (Flags & 0x20000) {
+        if (BSTVersion == 157) ushort Placement <comment="Index into Placements, after the sectors">;
+        else uint Placement;
+    }
+    else {
+        uint  Version <comment="2">;
+        VEC3F Minimum;
+        VEC3F Maximum;
+        GB_RENDER_PACKET Packet;
+    }
+} GB_BST_MESH <optimize=false, read=GBBSTMeshRead>;
+
+string GBBSTMeshRead(GB_BST_MESH &M) {
+    if (exists(M.Packet)) return Str("%s | material %u | %u verts", M.Name, M.Material, M.Packet.vertexCount);
+    return Str("%s | material %u | no geometry", M.Name, M.Material);
+}
+
+typedef struct {
+    char Name[32];
+    uint Values[8] <comment="Untraced">;
+} GB_BST_RECORD <read=this.Name>;
+
+typedef struct {
+    uint Count;
+    if (Count > 0) uint Values[Count];
+} GB_BST_LIST <read=Str("%u", this.Count)>;
+
+typedef struct {
+    char Name[64];
+    uint flagA <name="Flag A", comment="Boolean">;
+    uint flagB <name="Flag B", comment="Boolean">;
+    uint flagC <name="Flag C", comment="Boolean">;
+    uint unknownA <name="Unknown A">;
+    uint unknownB <name="Unknown B">;
+    uint Unused;
+    uint unknownC <name="Unknown C">;
+    if (BSTVersion != 127) uint unknownD <name="Unknown D">;
+    GB_BST_LIGHTMAP Lightmaps[(BSTVersion == 152) ? 1 : 3];
+    uint pageCount <name="Page Count">;
+    if (pageCount > 0) GB_BST_LIGHTMAP Pages[pageCount] <comment="Cube map (light probe) pages">;
+    uint portalCount <name="Portal Count">;
+    if (portalCount > 0) uint Portals[portalCount];
+    uint meshCount   <name="Mesh Count">;
+    uint recordCount <name="Record Count">;
+    if (BSTVersion == 157) uint moreMeshCount <name="More Mesh Count">;
+    if (meshCount > 0)   GB_BST_MESH Meshes[meshCount];
+    if (recordCount > 0) GB_BST_RECORD Records[recordCount];
+    if (exists(moreMeshCount)) {
+        if (moreMeshCount > 0) GB_BST_MESH moreMeshes[moreMeshCount] <name="More Meshes">;
+    }
+    GB_BVT Tree;
+    GB_BST_LIST Lists[3] <optimize=false, comment="Untraced">;
+    uint  chunkOffset <name="Chunk Offset", format=hex, comment="Absolute">;
+    uint  chunkSize   <name="Chunk Size">;
+    VEC3F Minimum;
+    VEC3F Maximum;
+} GB_BST_SECTOR <optimize=false, read=Str("%s | %u meshes", this.Name, this.meshCount)>;
+
+// A sector's geometry and lightmap pixels.
+int GBBSTHasVertices(GB_BST_MESH &M) {
+    if (!exists(M.Packet)) return false;
+    return BSTVersion == 127 || !(M.Flags & 0x8000);
+}
+
+typedef struct (GB_BST_SECTOR &Sector) {
+    local string Name <hidden=true> = Sector.Name;
+    local int m <hidden=true>;
+    for (m = 0; m < Sector.meshCount; m++) {
+        if (GBBSTHasVertices(Sector.Meshes[m])) {
+            if (DecodeVertices) GB_GEOMETRY Geometry(Sector.Meshes[m].Packet);
+            else                GB_RAW_GEOMETRY Geometry(Sector.Meshes[m].Packet);
+        }
+    }
+    if (exists(Sector.moreMeshCount)) {
+        for (m = 0; m < Sector.moreMeshCount; m++) {
+            if (GBBSTHasVertices(Sector.moreMeshes[m])) {
+                if (DecodeVertices) GB_GEOMETRY Geometry(Sector.moreMeshes[m].Packet);
+                else                GB_RAW_GEOMETRY Geometry(Sector.moreMeshes[m].Packet);
+            }
+        }
+    }
+    if (PaddingTo(FTell(), 32) > 0) ubyte Padding[PaddingTo(FTell(), 32)];
+    if (Sector.chunkOffset + Sector.chunkSize > FTell())
+        ubyte Lightmaps[Sector.chunkOffset + Sector.chunkSize - FTell()] <comment="The lightmap pages' pixels, then the cube map pages'; Ghostbusters: B, G, R, A">;
+} GB_BST_CHUNK <read=this.Name>;
+
+//---------------------------------------------------------------------------
+// Later versions: after the sectors
+//---------------------------------------------------------------------------
+
+typedef struct {
+    char  Model[48];
+    float Values[7] <comment="Untraced">;
+} GB_BST_VEGETATION <read=this.Model>;
+
+typedef struct {
+    uint Count;
+    if (Count > 0) GB_BST_VEGETATION Items[Count];
+} GB_BST_VEGETATION_LAYER <optimize=false, read=Str("%u models", this.Count)>;
+
+typedef struct {
+    uint Layer;
+    uint Count;
+    if (Count > 0) float Plants[7 * Count] <comment="7 floats each, untraced">;
+} GB_BST_PLANTS <optimize=false, read=Str("layer %u | %u", this.Layer, this.Count)>;
+
+// A patch of terrain
+typedef struct {
+    uint  Flags <format=hex, comment="0x40: an empty patch, 0x40000: no vertices of its own (every shipped patch)">;
+    uint  Segments;
+    ubyte Unknown;
+    if (!(Flags & 0x40)) {
+        int   Sector;
+        int   Material;
+        VEC3F Minimum;
+        VEC3F Maximum;
+        if (Material >= 0 && !(Flags & 0x40000)) ubyte Vertices[28 * (Segments + 1) * (Segments + 1)] <comment="28 bytes each">;
+        uint plantCount <name="Plant Count">;
+        if (plantCount > 0) GB_BST_PLANTS Plants[plantCount];
+    }
+} GB_BST_PATCH <optimize=false, read=Str("flags 0x%X", this.Flags)>;
+
+typedef struct {
+    int   Values[6] <comment="Untraced">;
+    float patchSize <name="Patch Size", comment="Probably the spacing; untraced">;
+    float Matrix[16];
+    uint  layerCount <name="Layer Count">;
+    if (layerCount > 0) GB_BST_VEGETATION_LAYER Layers[layerCount];
+    uint  Columns;
+    uint  Rows;
+    if (Columns * Rows > 0) GB_BST_PATCH Patches[Columns * Rows];
+} GB_BST_TERRAIN <optimize=false, read=Str("%u x %u", this.Columns, this.Rows)>;
+
+typedef struct {
+    char  Name[32];
+    VEC3F Position;
+    VEC3F unknownA <name="Unknown A">;
+    uint  Values[13] <comment="Untraced">;
+    VEC3F unknownB <name="Unknown B">;
+    uint  unknownC <name="Unknown C">;
+    uint  Count;
+    if (Count > 0) uint List[Count];
+    char  textureA[64] <name="Texture A">;
+    char  textureB[64] <name="Texture B">;
+    char  unknownD[64] <name="Unknown D">;
+} GB_BST_LIGHT <optimize=false, read=this.Name>;
+
+typedef struct { ubyte Data[236] <comment="Holds the names of its cube maps; untraced">; } GB_BST_PROBE;
+
+typedef struct {
+    char   Name[32];
+    ubyte  Data[36] <comment="Untraced">;
+    string Value;
+} GB_BST_NAMED_RECORD <optimize=false, read=this.Name>;
+
+typedef struct { ubyte Data[280] <comment="Untraced">; } GB_BST_DOORWAY;
+
+// None in the shipped levels
+typedef struct {
+    uint  unknownA <name="Unknown A">;
+    char  Name[32];
+    uint  unknownB <name="Unknown B">;
+    VEC3F unknownC <name="Unknown C">;
+    uint  unknownD <name="Unknown D">;
+    GB_PADDED_STRING stringA <name="String A">;
+    uint  unknownE <name="Unknown E">;
+    GB_PADDED_STRING stringB <name="String B">;
+    GB_PADDED_STRING stringC <name="String C">;
+    GB_PADDED_STRING stringD <name="String D">;
+    GB_PADDED_STRING stringE <name="String E">;
+    uint  Values[11];
+    uint  pieceCount <name="Piece Count">;
+    uint  linkCount  <name="Link Count">;
+    if (pieceCount > 0) ubyte Pieces[44 * pieceCount];
+    if (linkCount > 0)  ubyte Links[6 * linkCount];
+} GB_BST_BREAKABLE <optimize=false, read=this.Name>;
+
+typedef struct {
+    uint  Mesh <comment="Index into the repeated meshes">;
+    VEC3F Position;
+    float Rotation[9] <comment="3x3, rows; times a column vector">;
+    VEC3F Scale;
+} GB_BST_PLACEMENT <read=Str("mesh %u at (%g, %g, %g)", this.Mesh, this.Position.X, this.Position.Y, this.Position.Z)>;
+
+typedef struct {
+    uint  Version <comment="2">;
+    VEC3F Minimum;
+    VEC3F Maximum;
+    GB_RENDER_PACKET Packet;
+    if (DecodeVertices) GB_GEOMETRY Geometry(Packet);
+    else                GB_RAW_GEOMETRY Geometry(Packet);
+} GB_BST_REPEATED_MESH <optimize=false, read=Str("%u verts", this.Packet.vertexCount)>;
+
+typedef struct {
+    if (BSTVersion == 157) {
+        ubyte hasTerrain <name="Has Terrain?">;
+        if (hasTerrain) {
+            uint terrainCount <name="Terrain Count">;
+            if (terrainCount > 0) GB_BST_TERRAIN Terrains[terrainCount];
+        }
+    }
+    uint lightCount <name="Light Count">;
+    if (lightCount > 0) GB_BST_LIGHT Lights[lightCount];
+    uint probeCount <name="Probe Count">;
+    if (probeCount > 0) GB_BST_PROBE Probes[probeCount];
+    if (BSTVersion == 157) {
+        uint namedCount <name="Named Count">;
+        if (namedCount > 0) GB_BST_NAMED_RECORD Named[namedCount];
+    }
+    uint doorwayCount <name="Doorway Count">;
+    if (doorwayCount > 0) GB_BST_DOORWAY Doorways[doorwayCount];
+    uint breakableCount <name="Breakable Count">;
+    if (breakableCount > 0) GB_BST_BREAKABLE Breakables[breakableCount];
+    uint repeatedCount  <name="Repeated Count">;
+    uint placementCount <name="Placement Count">;
+    if (placementCount > 0) GB_BST_PLACEMENT Placements[placementCount];
+    if (repeatedCount > 0)  GB_BST_REPEATED_MESH repeatedMeshes[repeatedCount] <name="Repeated Meshes">;
+} GB_BST_AFTER_SECTORS <optimize=false>;
+
+//---------------------------------------------------------------------------
+// File
+//---------------------------------------------------------------------------
+
+struct {
+    struct {
+        uint Version <comment="127; 152 Silent Hill, 157 The Walking Dead">;
+        BSTVersion = Version;
+        uint textureVersion          <name="Texture Version", comment="7, 8, 8">;
+        uint materialVersion         <name="Material Version", comment="414, 487, 509">;
+        GBMaterialVersion = materialVersion;
+        uint meshVersion             <name="Mesh Version", comment="2">;
+        uint renderPacketVersion     <name="Render Packet Version", comment="9, 9, 10">;
+        uint breakerVersion          <name="Breaker Version", comment="11">;
+        uint breakerPropertiesVersion <name="Breaker Properties Version", comment="3">;
+        uint eventVersion            <name="Event Version", comment="1">;
+        uint lightPropertiesVersion  <name="Light Properties Version", comment="40 or 41; 42 in the later versions">;
+        if (Version == 157) uint decalVersion <name="Decal Version", comment="1">;
+        GB_DEPENDENCY_LIST Dependencies <comment="The lightmap and light probe .tga images">;
+        uint Values[(Version == 127) ? 10 : 24] <comment="Untraced; in 127 three are read as booleans, six as floats">;
+    } Header;
+
+    uint skyLayerCount <name="Sky Layer Count">;
+    if (skyLayerCount > 0) GB_BST_SKY_LAYER SkyLayers[skyLayerCount];
+
+    VEC3F sunDirection <name="Sun Direction">;
+    uint  sunColor[3]  <name="Sun Color", comment="Untraced encoding">;
+    uint  unknownA[50] <name="Unknown A">;
+    uint  unknownB[(BSTVersion == 127) ? 12 : 13] <name="Unknown B">;
+    VEC3F unknownC     <name="Unknown C">;
+    uint  unknownD[(BSTVersion == 127) ? 7 : 22] <name="Unknown D">;
+    if (BSTVersion != 127) {
+        char unknownName[64] <name="Unknown Name">;
+        uint unknownF[11]    <name="Unknown F">;
+    }
+    GB_PADDED_STRING unknownString <name="Unknown String", comment="Empty in Ghostbusters' levels">;
+    uint  unknownE[7]  <name="Unknown E">;
+    if (BSTVersion != 127) {
+        VEC3UI unknownG[8] <name="Unknown G">;
+        if (BSTVersion == 157) {
+            uint unknownH         <name="Unknown H">;
+            char unknownName2[64] <name="Unknown Name 2">;
+            uint unknownI         <name="Unknown I">;
+        }
+        uint  unknownJ[3]      <name="Unknown J">;
+        char  unknownName3[64] <name="Unknown Name 3">;
+        VEC3F unknownK[3]      <name="Unknown K">;
+        uint  unknownL         <name="Unknown L">;
+    }
+
+    uint materialCount <name="Material Count">;
+    for (i = 0; i < materialCount; i++) GB_MODEL_MATERIAL Material;
+    if (materialCount > 0) ushort materialFlags[materialCount] <name="Material Flags", comment="1 or 3, untraced">;
+
+    uint sectorCount <name="Sector Count">;
+    if (sectorCount > 0) GB_BST_SECTOR Sectors[sectorCount];
+
+    if (BSTVersion != 127) GB_BST_AFTER_SECTORS afterSectors <name="After Sectors">;
+
+    if (sectorCount > 0) {
+        if (Sectors[0].chunkOffset > FTell())
+            ubyte Unparsed[Sectors[0].chunkOffset - FTell()] <comment="127: lights, portals, breakables, extra meshes, BSP, navigation. Later: a byte per sector, BSP, navigation">;
+    }
+
+    for (j = 0; j < sectorCount; j++) {
+        FSeek(Sectors[j].chunkOffset);
+        GB_BST_CHUNK Chunk(Sectors[j]);
+    }
+} BST <name="Terminal Reality Infernal Engine .BST Level">;

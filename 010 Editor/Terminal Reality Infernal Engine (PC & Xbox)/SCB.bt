@@ -8,7 +8,8 @@
 //  Category: Scripts
 // File Mask: *.SCB
 //  ID Bytes: 
-//   History: 
+//   History:
+//     1.0 - Initial release
 //------------------------------------------------------------------------------------
 
 LittleEndian();
@@ -18,7 +19,7 @@ typedef struct {
     uint scriptLineCount    <name="Script Line Count">;
     uint redundantLineCount <name="Redundant Line Count">;
 } SCB_HEADER <name="Header", read=Str("Version %u | Script Line Count: %u | Redundant Line Count: %u",
-                                       this.Version, this.scriptLineCount, this.redundantLineCount)>;
+                                      this.Version, this.scriptLineCount, this.redundantLineCount)>;
 
 typedef struct {
     byte Data[FileSize() - sizeof(SCB_HEADER) - 8];

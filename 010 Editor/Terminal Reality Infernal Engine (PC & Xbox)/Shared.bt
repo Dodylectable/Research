@@ -1,0 +1,238 @@
+//---------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: Shared.bt
+//   Authors: Dodylectable
+//   Version: 1.0
+//   Purpose: Structures every Terminal Reality Infernal Engine model/level template shares:
+//            Materials and their texture-animation waveforms, render packets, vertex layouts
+//            Aeon Flux collision tree.
+//            Ghostbusters and newer isn't here, Check GB_Shared.bt instead.
+//  Category: Reverse Engineering
+//  Requires: ../Common.bt included by each template first.
+//     Usage: Set the global Game variable (GAME_BR1 / GAME_BR2 / GAME_AF) before declaring anything.
+//   History:
+//---------------------------------------------------------------------------
+
+typedef enum <int> { GAME_UNKNOWN = 0, GAME_BR1 = 1, GAME_BR2 = 2, GAME_AF = 3 } INFERNAL_GAME;
+local INFERNAL_GAME Game <hidden=true> = GAME_UNKNOWN;
+
+//===========================================================================
+// MATERIALS
+//===========================================================================
+
+typedef enum <uint> {
+    WAVE_CONSTANT      = 0, // Base
+    WAVE_SAWTOOTH      = 1, // Base + Amplitude * f
+    WAVE_SQUARE        = 2, // Base + Amplitude * floor(2f)
+    WAVE_SINE          = 3, // Base + Amplitude * sin(2 pi f)
+    WAVE_TRIANGLE      = 4, // Base + Amplitude * (2f <= 1 ? 2f : 2 - 2f)
+    WAVE_INVERSE_PULSE = 5, // Base + Amplitude * (1 - floor(1.5f))
+    WAVE_PULSE         = 6  // Base + Amplitude * floor(1.5f)
+} WAVE_TYPE;
+
+// Waveform: f = frac(Frequency * t + Phase), value = Base + Amplitude * wave(f).
+typedef struct {
+    WAVE_TYPE Type;
+    float Base, Amplitude, Frequency, Phase;
+} MATERIAL_WAVEFORM <read=Str("%s | (Base: %f | Amp: %f | Freq: %f | Phase: %f)", EnumToString(this.Type), this.Base, this.Amplitude, this.Frequency, this.Phase)>;
+
+typedef enum <uint> {
+    BLEND_OPAQUE      = 0,
+    BLEND_ALPHA_TEST  = 1, // Apply: Alpha Ref = 248 x A global scale (Fences, grates, foliage)
+    BLEND_ALPHA_BLEND = 8  // Apply: Alpha Ref 0 (Glass, screens; also many characters with opaque alpha)
+} MATERIAL_BLEND_MODE;
+
+typedef struct {
+    uint Unused <comment="0 on every retail material">;
+    uint Handle <comment="Runtime texture handle; The game zeroes layer 0's, The others hold tool leftovers">;
+    char Name[64];
+} MATERIAL_LAYER <read=this.Name>;
+
+typedef enum <uint> {
+    TEXTURE_FLAG_IGNORE_BUMP_GLOSS = 1,
+    TEXTURE_FLAG_UNKNOWN_1         = 2,    // Seen on BloodRayne 2
+    TEXTURE_FLAG_ROTATE            = 4,
+    TEXTURE_FLAG_SCROLL            = 8,
+    TEXTURE_FLAG_FLIPBOOK          = 16,
+    TEXTURE_FLAG_SCALE             = 32,
+    TEXTURE_FLAG_UNKNOWN_2         = 64,   // Seen on BloodRayne 2
+    TEXTURE_FLAG_MATRIX            = 124,
+    TEXTURE_FLAG_UNKNOWN_3         = 128,  // Seen on BloodRayne 2
+    TEXTURE_FLAG_UNKNOWN_4         = 2048, // Seen on Aeon Flux
+    TEXTURE_FLAG_UNKNOWN_5         = 16384 // Seen on Aeon Flux
+} MATERIAL_TEXTURE_FLAGS;
+
+typedef struct { uint Frame; float Duration; } MATERIAL_CUSTOM_FRAME <read=Str("Frame %u for %f seconds", this.Frame, this.Duration)>;
+
+// BR2: uint32 version 7 + 356 bytes. AF: u32 version 11 + 488 bytes. (BST materials omit the version.)
+typedef struct (int hasVersion) {
+    if (hasVersion) uint Version    <comment="7: BR2 | 11: AF">;
+    MATERIAL_BLEND_MODE blendMode   <name="Blend Mode">;
+    MATERIAL_LAYER Diffuse;
+    MATERIAL_LAYER Bump             <comment="Stage 1. A tangent-space normal map">;
+    MATERIAL_LAYER Gloss            <comment="Stage 4. A colored specular mask">;
+    uint textureMode                <name="Texture Mode",   comment="Handed to the renderer for stages 0/1/4. 0 normally; 2 and 3 on a few BR2 level materials">;
+    uint textureFlags               <name="Texture Flags",  comment="0x01 ignore bump+gloss | 0x04 rotate | 0x08 scroll | 0x10 flipbook | 0x20 scale (0x7C = has a texture matrix). Seen unnamed: BR2 0x02/0x40/0x80, AF 0x800-0x4000", format=hex>;
+    MATERIAL_WAVEFORM flipbookFrame <name="Flipbook Frame", comment="Flag 0x10">;
+    MATERIAL_WAVEFORM Rotation      <comment="Flag 0x04, Degrees">;
+    MATERIAL_WAVEFORM UScale        <name="U Axis Scale",   comment="Flag 0x20">;
+    MATERIAL_WAVEFORM VScale        <name="V Axis Scale",   comment="Flag 0x20">;
+    MATERIAL_WAVEFORM UScroll       <name="U Axis Scroll",  comment="Flag 0x08">;
+    MATERIAL_WAVEFORM VScroll       <name="V Axis Scroll",  comment="Flag 0x08">;
+    uint flipbookColumns            <name="Flipbook Columns">;
+    uint flipbookRows               <name="Flipbook Rows">;
+    if (Game == GAME_AF) {
+        uint customFrameCount       <name="Custom Frame Count", comment="0: FlipbookFrame drives the flipbook; Else this sequence would be( speed = flipbookFrame.Phase)">;
+        MATERIAL_CUSTOM_FRAME customFrames[16] <name="Custom Frames">;
+    }
+} BFM_MATERIAL <optimize=false, read=Str("%s | %s | %s | %s", EnumToString(this.blendMode), this.Diffuse.Name, this.Bump.Name, this.Gloss.Name)>;
+
+// BR1 material: 248 bytes and no version, Text form "%f,%f,%f,%d,%d," then the three names.
+typedef struct {
+    VEC3F  primaryValues   <name="Primary Values",   comment="X: Always 1.0 | Y: 1.0 or N/255 | Z: 32.0 on all but one material">;
+    VEC2SI secondaryValues <name="Secondary Values", comment="Always 0">;
+
+    FSkip(12); // Reserved
+    uint  diffuseHandle    <name="Diffuse Handle",   comment="Runtime">;
+    char  diffuseMap[64]   <name="Diffuse Map">;
+    FSkip(4); // Reserved  
+    uint  bumpHandle       <name="Bump Handle",      comment="Runtime">;
+    char  bumpMap[64]      <name="Bump Map">;
+    FSkip(4); // Reserved  
+    uint  glossHandle      <name="Gloss Handle",     comment="Runtime">;
+    char  glossMap[64]     <name="Gloss Map">;
+
+    uint  textureMode      <name="Texture Mode",     comment="Text I3+: 0 or 3">;
+} BFM_MATERIAL_BR1 <read=Str("%s | %s | %s", this.diffuseMap, this.bumpMap, this.glossMap)>;
+
+//===========================================================================
+// RENDER PACKETS AND VERTICES
+//===========================================================================
+
+typedef enum <uint> {
+    VT_SIMPLE         = 1, // 32 bytes
+    VT_SIMPLE_VARIANT = 2, // 32 bytes
+    VT_SKELETAL       = 4, // 128 bytes
+    VT_STATIC         = 6, // BR1 76, BR2 80, AF 40 bytes
+    VT_POSITIONS_ONLY = 7  // Aeon Flux Only; 12 bytes
+} VERTEX_TYPE;
+
+int VertexStride(int vertexType) {
+    if (vertexType == VT_SIMPLE || vertexType == VT_SIMPLE_VARIANT) return 32;
+    if (vertexType == VT_SKELETAL)       return 128;
+    if (vertexType == VT_POSITIONS_ONLY) return 12;
+    if (vertexType == VT_STATIC) {
+        if (Game == GAME_BR1) return 76;
+        if (Game == GAME_AF)  return 40;
+        return 80;
+    }
+    return 0;
+}
+
+typedef struct {
+    uint Version           <comment="2">;
+    uint Size              <comment="vertexCount * stride + faceCount * 6 (AF: rounded up to 4)">;
+    VERTEX_TYPE vertexType <name="Vertex Type">;
+    uint vertexCount       <name="Vertex Count">;
+    uint faceCount         <name="Face Count">;
+    uint boneCount         <name="Bone Count", comment="0 or a small float on static meshes">;
+    if (Game == GAME_BR1) uint unknownB <comment="BR1 Only: (0: Skeletal Mesh | 1: Static Mesh)", format=hex>;
+} RENDER_PACKET <read=Str("%s | %u Vertices | %u Faces", EnumToString(this.vertexType), this.vertexCount, this.faceCount)>;
+
+// D3DCOLOR: Stored as BGRA; Alpha is 255 on every retail vertex; Level vertices carry baked light.
+typedef struct { ubyte B, G, R, A; } D3DCOLOR <read=Str("(R: %u | G: %u | B: %u | A: %u)", this.R, this.G, this.B, this.A)>;
+
+string Read_AEONFLUX_UVMap(uint &V) {
+    local int U = V & 0xFFFF; local int W = (V >> 16) & 0xFFFF;
+    if (U & 0x8000) U -= 0x10000;
+    if (W & 0x8000) W -= 0x10000;
+    return Str("(X: %f | Y: %f)", U / 4096.0, W / 4096.0);
+}
+
+typedef struct { VEC3F Position, Normal; VEC2F UV; } VERTEX_SIMPLE;
+
+// BR1 76 bytes / BR2 80 bytes. Tangent runs along dP/du, Bitangent along dP/dv (Engine V runs top-down).
+// Lightmap UV and Light Vector are only filled on level geometry otherwise zero.
+typedef struct {
+    VEC3F Position, Normal;
+    VEC2F UV;
+    VEC3F Tangent, Bitangent;
+    VEC2F lightmapUV  <name="Lightmap UV",  comment="Levels: UVs into the lightmap pages, in [0, 1]">;
+    VEC3F lightVector <name="Light Vector", comment="Levels: Unit light direction for dot3 bump lighting">;
+    if (Game == GAME_BR2) D3DCOLOR Color;
+} VERTEX_STATIC;
+
+// AF 40 bytes: BR2's vertex, packed (UVs as s16 * 4096 and directions as 11:11:10).
+typedef struct {
+    VEC3F Position;
+    uint  UV          <read=Read_AEONFLUX_UVMap>;
+    uint  lightmapUV  <name="Lightmap UV", read=Read_AEONFLUX_UVMap, comment="0 on models">;
+    NORMPACKED3 Normal;
+    NORMPACKED3 Tangent;
+    NORMPACKED3 Bitangent;
+    NORMPACKED3 lightVector <name="Light Vector", comment="In (tangent, bitangent, normal) space; 0 on models">;
+    D3DCOLOR Color;
+} VERTEX_STATIC_AF;
+
+// 128 bytes; Identical in all three games. Rest position = sum over k < WeightCount of Weights[k] * (Offsets[k] + head of bone Bones[k]);
+// Heads are the BFM bind translations summed down the SKB hierarchy (the rest pose has no rotation).
+typedef struct {
+    uint   weightCount <name="Weight Count", comment="1 -> 4">;
+    VEC3F  Position[4] <comment="Bone Relative">;
+    VEC4F  Weights;
+    VEC3F  Normal;
+    VEC4UI Indices     <comment="Aeon Flux models with <= 51 bones store FLOAT shader registers: 29 + 3b (b < 21), -95 + 3(b - 21) (b < 40), -36 + 3(b - 40)">;
+    VEC2F  UV;
+    VEC3F  Tangent, Bitangent;
+} VERTEX_SKELETAL;
+
+typedef struct (uint vertexType, uint vertexCount, uint faceCount) {
+    if (vertexCount > 0) {
+        if      (vertexType == VT_SKELETAL)                  VERTEX_SKELETAL  Vertices[vertexCount] <optimize=false>;
+        else if (vertexType == VT_STATIC && Game == GAME_AF) VERTEX_STATIC_AF Vertices[vertexCount] <optimize=false>;
+        else if (vertexType == VT_STATIC)                    VERTEX_STATIC    Vertices[vertexCount] <optimize=false>;
+        else if (vertexType == VT_POSITIONS_ONLY)            VEC3F            Vertices[vertexCount] <optimize=false>;
+        else                                                 VERTEX_SIMPLE    Vertices[vertexCount] <optimize=false>;
+    }
+    if (faceCount > 0) VEC3US Triangles[faceCount] <comment="Winding: Cross(B - A, C - A) points along the normal">;
+    if (Game == GAME_AF) Align(4);
+} PACKET_DATA <optimize=false>;
+
+//===========================================================================
+// BOUNDING VOLUME TREE (AF collision)
+//   u32 version 1, u32 memorySize, then a depth-first node stream.
+//   memorySize = 32 + 64 per branch + (12 + 12 vertexCount + 4 faceCount) per leaf.
+//   A leaf carries copies of the vertices its triangles use. Leaf boxes = vertex bounds +- 0.01; branch boxes = the exact union of the two children.
+//===========================================================================
+
+typedef struct {
+    uint Packed <format=hex>;
+    local uint I1 = Packed & 31; local uint I2 = (Packed >> 5) & 31; local uint I3 = (Packed >> 10) & 31;
+    local uint Surface = Packed >> 15;
+} BVT_TRIANGLE <read=Str("Surface %u | (%u | %u | %u)", this.Surface, this.I1, this.I2, this.I3)>;
+
+struct BVT_NODE;
+struct BVT_NODE {
+    VEC3F Minimum;
+    VEC3F Maximum;
+    uint  isBranch <name="Is Branch?">;
+    if (isBranch) {
+        struct BVT_NODE Left;
+        struct BVT_NODE Right;
+    }
+    else {
+        ushort vertexCount <name="Vertex Count">;
+        ushort faceCount   <name="Face Count">;
+        if (vertexCount > 0) VEC3F        Vertices[vertexCount] <optimize=false>;
+        if (faceCount > 0)   BVT_TRIANGLE Triangles[faceCount] <comment="Leaf vertex indices + The triangle's surface byte", optimize=false>;
+    }
+};
+
+typedef struct {
+    uint Version    <comment="Always 1">;
+    uint memorySize <name="Memory Size">;
+    if (memorySize > 0) struct BVT_NODE Root;
+} BOUNDING_VOLUME_TREE <optimize=false>;
+
+//---------------------------------------------------------------------------

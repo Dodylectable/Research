@@ -1,0 +1,413 @@
+//---------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: GB_Shared.bt
+//   Authors: Dodylectable
+//   Version: 1.2
+//   Purpose: Structures every Ghostbusters: The Video Game Remastered template shares: dependency
+//            lists, padded strings, the third-generation material (v414), render packets (v9) and
+//            their vertices, and the collision tree (v3).
+//  Category: Shared
+// File Mask: (included by GB_*.bt)
+//  ID Bytes:
+//   History:
+//-----------------------------------------------------------------------------------
+
+// Requires ../Common.bt, included by each template first.
+
+// Every binary asset starts with its version and a dependency list: A 16-byte asset ID, (path, ID) pairs ended by an empty path then zero padding to a multiple of 4 of the FILE offset. The game only skips it.
+// Strings come in two forms: Padded so that their own length (with its null) is a multiple of 4, Counted from the string's start and not the file's or a fixed field.
+
+// GAMES AND VERSIONS (The GB_*.bt templates read all three games):
+//                        Ghostbusters   Silent Hill   The Walking Dead
+//     .bfm                    20            22              23
+//     .smb                    19            19              21
+//     .mtb / material        414           487             509
+//     .tex                     7             8               8
+//     .skb                    30            36              48
+//     .bst                   127           152             157
+//     render packet            9             9              10
+//     collision mesh           6             7               8
+//     collision tree           3             4               5
+
+// Units are feet, Y-Up, Left-Handed (All three games). Unused bytes of fixed fields and matrices are 0xCD (memory the tools never filled in).
+
+// Set by each template from the material version in the file's header: Some layouts depend on the game.
+local uint GBMaterialVersion <hidden=true> = 414;
+
+//---------------------------------------------------------------------------
+// Dependency list and strings
+//---------------------------------------------------------------------------
+
+typedef struct {
+    string Path;
+    ubyte  assetID[16] <name="Asset ID", format=hex>;
+} GB_DEPENDENCY <read=this.Path>;
+
+typedef struct {
+    local int Count = 0;
+    ubyte assetID[16] <name="Asset ID", format=hex, comment="This asset's own ID">;
+    while (ReadUByte(FTell()) != 0) {
+        GB_DEPENDENCY Dependency;
+        Count++;
+    }
+    ubyte Terminator <comment="The empty path that ends the list">;
+    if (PaddingTo(FTell(), 4) > 0) ubyte Padding[PaddingTo(FTell(), 4)] <comment="To a multiple of 4 of the file offset">;
+} GB_DEPENDENCY_LIST <read=Str("%d dependencies", this.Count)>;
+
+// A NUL-terminated string padded so its length (NUL included) is a multiple of 4.
+typedef struct {
+    local int64 Start <hidden=true> = FTell();
+    string Value;
+    if (PaddingTo(FTell() - Start, 4) > 0) ubyte Padding[PaddingTo(FTell() - Start, 4)];
+} GB_PADDED_STRING <read=this.Value>;
+
+//---------------------------------------------------------------------------
+// User data list, version 1 (the same in all three games): typed key / value pairs
+//---------------------------------------------------------------------------
+
+typedef enum <uint> { GB_USER_STRING = 0, GB_USER_INT = 1, GB_USER_FLOAT = 2 } GB_USER_DATA_TYPE;
+
+typedef struct {
+    uint Key <format=hex>;
+    GB_USER_DATA_TYPE Type;
+    switch (Type) {
+        case GB_USER_STRING: GB_PADDED_STRING Value; break;
+        case GB_USER_INT:    int Value; break;
+        case GB_USER_FLOAT:  float Value; break;
+    }
+} GB_USER_DATA <optimize=false>;
+
+typedef struct {
+    uint Version <comment="1">;
+    uint Count;
+    if (Count > 0) GB_USER_DATA Items[Count];
+} GB_USER_DATA_LIST <optimize=false, read=Str("%u items", this.Count)>;
+
+//---------------------------------------------------------------------------
+// Node link, 136 bytes (The Walking Dead: .smb 21 and .skb 48)
+//---------------------------------------------------------------------------
+
+typedef struct {
+    char  Name[32];
+    char  Node[32];
+    uint  Kind <comment="1 = attached to the node of that name">;
+    int   Part <comment="That node's part number (meshes, then collisions, then nodes); -1 = none">;
+    float Matrix[16] <comment="4x4">;
+} GB_LINK <read=Str("%s on %s", this.Name, this.Node)>;
+
+//---------------------------------------------------------------------------
+// Material, generation 3, version 414; 487 Silent Hill, 509 The Walking Dead: only the shader programs differ
+//   Stand-alone in materials\<name>.mtb, or inline in a model / level (a first
+//   byte of 0 means u32 0 followed by the material; anything else is the material's name).
+//---------------------------------------------------------------------------
+
+typedef struct {
+    char Slot[16]  <comment="The material author's name: diffuse, normal, specular, diffuse2, selfIllum, intact_diff, gradient, etc.">;
+    char Path[64]  <comment="Relative to art\\ with the source extension; The game loads art\\<stem>.tex">;
+    uint Values[2]    <comment="Untraced">;
+    uint textureFlags <name="Texture Flags", comment="The Flags of the .tex the path names">;
+    uint Type         <comment="The slot's kind: 0 diffuse, 1 normal, 6 specular, 10 selfIllum, 12 diffuse2, 13 normal2, 20 specular2, 24 mask, etc.">;
+    uint Value        <comment="Untraced">;
+} GB_MATERIAL_TEXTURE <read=Str("%s = %s", this.Slot, this.Path)>;
+
+typedef struct {
+    uint  Version <comment="1">;
+    ubyte Waveform[20] <comment="Untraced (BR2's waveform is base, amplitude, phase, frequency, type)">;
+} GB_WAVEFORM;
+
+// Texture transform
+typedef struct {
+    uint Version <comment="1">;
+    uint Value;
+    GB_WAVEFORM Waveforms[6];
+    uint unknownA <name="Unknown A">;
+    uint unknownB <name="Unknown B">;
+    uint keyCount <name="Key Count">;
+    if (keyCount > 0) uint Keys[keyCount * 2] <comment="8 bytes per key, untraced">;
+} GB_TEXTURE_TRANSFORM;
+
+typedef struct {
+    char Name[16] <comment="The game sets or animates the values by this name">;
+    uint Count    <comment="At most 12">;
+    uint Constant <comment="Shader constant">;
+    if (Count > 0) float Values[Count];
+} GB_PARAMETER_SET <optimize=false, read=Str("%s | %u values", this.Name, this.Count)>;
+
+typedef enum <uint> {
+    GB_BLEND_OPAQUE      = 0,
+    GB_BLEND_ALPHA_TEST  = 1,
+    GB_BLEND_ALPHA_BLEND = 8
+} GB_BLEND_MODE;
+
+// A compiled shader
+typedef struct {
+    uint Version <comment="2 or 3; The Walking Dead 6">;
+    if (Version != 2) uint Extra;
+    uint codeSize <name="Code Size">;
+    if (GBMaterialVersion != 414) uint Extra2 <name="Extra 2">;
+    if (codeSize > 0) ubyte Code[codeSize] <comment="Ghostbusters: DXBC. Silent Hill: GXP. The Walking Dead: D3D9 bytecode (ps_3_0 / vs_3_0)">;
+    uint valueCount <name="Value Count">;
+    if (valueCount > 0) uint Values[valueCount];
+} GB_SHADER_PROGRAM <read=Str("%u bytes", this.codeSize)>;
+
+typedef struct {
+    GB_SHADER_PROGRAM Program;
+    uint inputLayout <name="Input Layout">;
+} GB_VERTEX_SHADER;
+
+typedef struct {
+    GB_SHADER_PROGRAM Program;
+    uint Count;
+    if (Count > 0) uint Values[Count];
+} GB_PIXEL_SHADER;
+
+typedef struct {
+    uint Unknown;
+    uint vertexShader <name="Vertex Shader">;
+    uint pixelShader  <name="Pixel Shader">;
+} GB_SHADER_COMBINATION;
+
+// The shader block; in every shipped material
+typedef struct {
+    uint Version <comment="As the material's">;
+    uint vertexShaderCount <name="Vertex Shader Count">;
+    uint pixelShaderCount  <name="Pixel Shader Count">;
+    uint combinationCount  <name="Combination Count">;
+    uint Flags <format=hex>;
+    if (vertexShaderCount > 0) GB_VERTEX_SHADER VertexShaders[vertexShaderCount] <optimize=false>;
+    if (pixelShaderCount > 0)  GB_PIXEL_SHADER PixelShaders[pixelShaderCount] <optimize=false>;
+    if (combinationCount > 0)  GB_SHADER_COMBINATION Combinations[combinationCount];
+} GB_SHADER_BLOCK;
+
+typedef struct {
+    uint Version <comment="414, 487 Silent Hill, 509 The Walking Dead">;
+    GBMaterialVersion = Version;
+    GB_DEPENDENCY_LIST Dependencies <comment="The source .tga images">;
+    uint materialID    <name="Material ID", format=hex, comment="Differs per material, untraced">;
+    GB_BLEND_MODE blendMode <name="Blend Mode">;
+    uint shaderFlags   <name="Shader Flags", format=hex, comment="The top 4 bits are split off into their own field (use untraced)">;
+    uint geometryTypes <name="Geometry Types", format=hex, comment="Bit mask; a skinned model asks for 2 and the game refuses a material without it">;
+    uint unknown2      <name="Unknown 2">;
+    uint textureCount  <name="Texture Count">;
+    if (textureCount > 0) GB_MATERIAL_TEXTURE Textures[textureCount];
+    uint transformCount <name="Transform Count">;
+    if (transformCount > 0) GB_TEXTURE_TRANSFORM Transforms[transformCount] <optimize=false>;
+    uint parameterSetCount <name="Parameter Set Count">;
+    if (parameterSetCount > 0) GB_PARAMETER_SET ParameterSets[parameterSetCount] <optimize=false>;
+    GB_SHADER_BLOCK Shaders;
+} GB_MATERIAL <read=Str("%u textures", this.textureCount)>;
+
+typedef struct {
+    if (ReadUByte(FTell()) != 0) { GB_PADDED_STRING Name <comment="The game loads materials\\<name>.mtb">; }
+    else {
+        uint Inline <comment="0: the material follows">;
+        GB_MATERIAL Material;
+    }
+} GB_MODEL_MATERIAL <read=GBModelMaterialRead>;
+
+string GBModelMaterialRead(GB_MODEL_MATERIAL &M) {
+    if (exists(M.Name)) return M.Name.Value;
+    return "(inline)";
+}
+
+//---------------------------------------------------------------------------
+// Render packet, version 9; version 10 The Walking Dead, the same layout
+//   22 vertex elements, one per slot, give the D3D11 input layout the game builds: the file's vertex
+//   bytes are the GPU's. Slots:
+//     0 POSITION, 1 NORMAL, 2 TEXCOORD0, 3 TEXCOORD1, 4 TEXCOORD2, 5 BINORMAL0 (tangent),
+//     8 BINORMAL1 (bitangent), 11 COLOR0, 12 TEXCOORD3 (lightmap), 15 COLOR1 (R32 float),
+//     16 BLENDINDICES, 17 BLENDWEIGHT, 18 TEXCOORD2 (float), 19-21 COLOR1-3 (baked light)
+//   Blend indices index the packet's palette (skinned models), not the skeleton.
+//   Geometry is stored elsewhere (after all headers): vertexCount x stride bytes, then
+//   triangleCount x 3 u16; stride = (dataSize - 6 x triangleCount) / vertexCount. Silent Hill pads each
+//   packet's data with zeros to a multiple of 4 bytes, counted from its own start.
+//   Type 11 is Silent Hill's normal and tangent: X, Y, Z / 127, the fourth byte padding (checked: the
+//   decoded normals are 0.987 to 1.0 long and agree with the triangles' winding).
+//---------------------------------------------------------------------------
+
+typedef enum <uint> {
+    GB_UNUSED = 0,
+    GB_FLOAT2 = 2,
+    GB_FLOAT3 = 3,
+    GB_FLOAT4 = 4,
+    GB_HALF2  = 5,
+    GB_HALF4  = 6,
+    GB_FLOAT1 = 7,
+    GB_SHORT4 = 8,
+    GB_COLOR  = 9,
+    GB_BYTE4N = 11
+} GB_VERTEX_TYPE;
+
+string GetGBSlotName(int Slot) {
+    switch (Slot) {
+        case  0: return "Position";
+        case  1: return "Normal";
+        case  2: return "UV";
+        case  3: return "UV 2";
+        case  4: return "UV 3";
+        case  5: return "Tangent";
+        case  8: return "Bitangent";
+        case 11: return "Color";
+        case 12: return "Lightmap UV";
+        case 15: return "Extra (Float)";
+        case 16: return "Blend Indices";
+        case 17: return "Blend Weights";
+        case 18: return "UV (Float)";
+        case 19: return "Light 1";
+        case 20: return "Light 2";
+        case 21: return "Light 3";
+    }
+    return Str("Slot %d", Slot);
+}
+
+typedef struct (int Slot) {
+    local int Index <hidden=true> = Slot;
+    uint Offset;
+    uint Unused;
+    GB_VERTEX_TYPE Type;
+} GB_VERTEX_ELEMENT <name=GBVertexElementName, read=GBVertexElementRead>;
+
+string GBVertexElementName(GB_VERTEX_ELEMENT &E) { return GetGBSlotName(E.Index); }
+string GBVertexElementRead(GB_VERTEX_ELEMENT &E) {
+    if (E.Type == GB_UNUSED) return "-";
+    return Str("%s at %u", EnumToString(E.Type), E.Offset);
+}
+
+typedef struct {
+    ushort Unknown;
+    uint   A;
+    uint   B;
+} GB_MORPH;
+
+typedef struct {
+    local int s <hidden=true>;
+    uint Version <comment="9; The Walking Dead 10">;
+    uint dataSize <name="Data Size", comment="Vertices + triangles">;
+    for (s = 0; s < 22; s++) GB_VERTEX_ELEMENT Elements(s);
+    uint vertexCount   <name="Vertex Count">;
+    uint triangleCount <name="Triangle Count">;
+    uint paletteSize   <name="Palette Size", comment="Skinned models: the bones the packet's palette holds; 0 elsewhere">;
+    uint morphCount    <name="Morph Count", comment="0 in every retail file">;
+    if (morphCount > 0) GB_MORPH Morphs[morphCount];
+    local uint Stride = (vertexCount > 0) ? (dataSize - 6 * triangleCount) / vertexCount : 0;
+} GB_RENDER_PACKET <read=Str("%u verts | %u tris | stride %u", this.vertexCount, this.triangleCount, this.Stride)>;
+
+typedef struct (int Slot, uint Type) {
+    local int Index <hidden=true> = Slot;
+    switch (Type) {
+        case GB_FLOAT2: VEC2F  Value; break;
+        case GB_FLOAT3: VEC3F  Value; break;
+        case GB_FLOAT4: VEC4F  Value; break;
+        case GB_HALF2:  VEC2HF Value; break;
+        case GB_HALF4:  VEC4HF Value; break;
+        case GB_FLOAT1: float  Value; break;
+        case GB_SHORT4: VEC4SS Value; break;
+        case GB_COLOR:  COLOR_BGRA Value; break;
+        case GB_BYTE4N: VEC4SBN Value; break;
+    }
+} GB_VERTEX_ATTRIBUTE <name=GBVertexAttributeName>;
+
+string GBVertexAttributeName(GB_VERTEX_ATTRIBUTE &A) { return GetGBSlotName(A.Index); }
+
+typedef struct (GB_RENDER_PACKET &Packet) {
+    local int64 Base <hidden=true> = FTell();
+    local int s <hidden=true>;
+    for (s = 0; s < 22; s++) {
+        if (Packet.Elements[s].Type != GB_UNUSED) {
+            FSeek(Base + Packet.Elements[s].Offset);
+            GB_VERTEX_ATTRIBUTE Attribute(s, Packet.Elements[s].Type);
+        }
+    }
+    FSeek(Base + Packet.Stride);
+} GB_VERTEX;
+
+typedef struct (GB_RENDER_PACKET &Packet) {
+    local int64 Start <hidden=true> = FTell();
+    local uint VertexCount <hidden=true> = Packet.vertexCount;
+    local uint TriangleCount <hidden=true> = Packet.triangleCount;
+    if (VertexCount > 0)   GB_VERTEX Vertices(Packet)[VertexCount] <optimize=false>;
+    if (TriangleCount > 0) VEC3US Triangles[TriangleCount];
+    if (GBMaterialVersion == 487 && PaddingTo(FTell() - Start, 4) > 0) ubyte Padding[PaddingTo(FTell() - Start, 4)];
+} GB_GEOMETRY <read=Str("%u verts | %u tris", this.VertexCount, this.TriangleCount)>;
+
+// The same bytes without decoding every vertex (levels hold over a million).
+typedef struct (GB_RENDER_PACKET &Packet) {
+    local int64 Start <hidden=true> = FTell();
+    if (Packet.vertexCount > 0)   ubyte vertexData[Packet.Stride * Packet.vertexCount] <name="Vertex Data">;
+    if (Packet.triangleCount > 0) VEC3US Triangles[Packet.triangleCount];
+    if (GBMaterialVersion == 487 && PaddingTo(FTell() - Start, 4) > 0) ubyte Padding[PaddingTo(FTell() - Start, 4)];
+} GB_RAW_GEOMETRY;
+
+//---------------------------------------------------------------------------
+// Collision tree, version 3
+//   Aeon Flux's tree (see Shared.bt). A leaf carries copies of the vertices its triangles use; each
+//   triangle packs three 5-bit leaf vertex indices, the rest is the triangle's own flags byte from the
+//   collision mesh (all 132,954 retail leaf triangles). Boxes are 0.01 larger than their vertices.
+//   Memory size = 4 + 44 per branch + 48 per leaf + 12 per leaf vertex + 4 per leaf triangle (every retail
+//   tree).
+//   Version 4, Silent Hill: a memory size before the leaf count; nothing
+//   follows when it is 0.
+//   Version 5, The Walking Dead: a type (always 1) before the memory size, and a leaf holds its triangles'
+//   corners and normals (see GB_BVT_TRIANGLE_DATA below).
+//---------------------------------------------------------------------------
+
+typedef struct {
+    uint Packed <format=hex>;
+    local uint I1 = Packed & 31; local uint I2 = (Packed >> 5) & 31; local uint I3 = (Packed >> 10) & 31;
+    local uint Surface = Packed >> 15;
+} GB_BVT_TRIANGLE <read=Str("Surface %u | (%u | %u | %u)", this.Surface, this.I1, this.I2, this.I3)>;
+
+local uint GBTreeVersion <hidden=true> = 3;
+
+// Version 5: the triangle itself, its corners in the collision mesh's order. Boxes are 0.01 larger than their triangles;
+// at most 16 triangles per leaf. Memory size = 36 + 72 per branch + (12 + 52n + 2n, padded to 4) per leaf.
+typedef struct {
+    VEC3F Corner0;
+    float normalX <name="Normal X">;
+    VEC3F Corner1;
+    float normalY <name="Normal Y">;
+    VEC3F Corner2;
+    float normalZ <name="Normal Z", comment="normalize(cross(corner1 - corner0, corner2 - corner0))">;
+    uint  Surface <comment="The collision mesh's triangle flag">;
+} GB_BVT_TRIANGLE_DATA <read=Str("Surface %u", this.Surface)>;
+
+struct GB_BVT_NODE;
+struct GB_BVT_NODE {
+    VEC3F Minimum;
+    VEC3F Maximum;
+    uint  isBranch <name="Is Branch?">;
+    if (isBranch) {
+        struct GB_BVT_NODE Left;
+        struct GB_BVT_NODE Right;
+    }
+    else if (GBTreeVersion == 5) {
+        uint leafTriangleCount <name="Leaf Triangle Count">;
+        if (leafTriangleCount > 0) {
+            GB_BVT_TRIANGLE_DATA triangleData[leafTriangleCount] <name="Triangle Data">;
+            ushort Reserved[leafTriangleCount] <comment="Always 0">;
+        }
+    }
+    else {
+        ushort vertexCount   <name="Vertex Count">;
+        ushort triangleCount <name="Triangle Count">;
+        if (vertexCount > 0)   VEC3F Vertices[vertexCount];
+        if (triangleCount > 0) GB_BVT_TRIANGLE Triangles[triangleCount] <optimize=false>;
+    }
+};
+
+typedef struct {
+    uint Version <comment="3; 4 Silent Hill, 5 The Walking Dead">;
+    GBTreeVersion = Version;
+    local uint hasNodes <hidden=true> = 1;
+    if (Version == 5) uint Type <comment="1">;
+    if (Version != 3) {
+        uint memorySize <name="Memory Size", comment="0 = no tree, and nothing follows">;
+        hasNodes = memorySize;
+    }
+    if (hasNodes != 0) {
+        if (Version == 3) { uint treeSize <name="Memory Size">; hasNodes = treeSize; }
+        else              { uint leafCount <name="Leaf Count">; hasNodes = leafCount; }
+        if (hasNodes > 0) struct GB_BVT_NODE Root;
+    }
+} GB_BVT <optimize=false>;

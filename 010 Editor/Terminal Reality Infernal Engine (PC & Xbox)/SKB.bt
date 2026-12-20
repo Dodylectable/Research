@@ -1,0 +1,198 @@
+//-----------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: SKB.bt
+//   Authors: Dodylectable, BloodHammer, turfster (Initial Research)
+//   Version: 2.1
+//   Purpose: Terminal Reality's Infernal Engine skeletons (BloodRayne, BloodRayne 2, Aeon Flux)
+//  Category: Skeletons
+// File Mask: *.SKB
+//  ID Bytes: 02 00 00 00 | 0C 00 00 00 | 10 00 00 00
+//   History:
+//-----------------------------------------------------------------------------
+
+LittleEndian();
+#include "../Common.bt"
+
+local int i <hidden=true>;
+local int t <hidden=true>;
+
+typedef enum <uint> {
+    BLOODRAYNE   = 2,
+    BLOODRAYNE_2 = 12,
+    AEON_FLUX    = 16
+} SKB_VERSION;
+
+local uint version <hidden=true> = ReadUInt(0);
+if (version != BLOODRAYNE && version != BLOODRAYNE_2 && version != AEON_FLUX) Error("SKB: unknown version %u (BR1 2, BR2 12, AF 16).", version);
+
+//-----------------------------------------------------------------------------
+// Bones and flags
+//-----------------------------------------------------------------------------
+
+typedef struct {
+    char boneName[32] <name="Bone Name">;
+    int  boneParent   <name="Bone Parent", comment="-1 = root">;
+} SKB_BONE_BR1 <read=Str("%s | Parent: %d", this.boneName, this.boneParent)>;
+
+typedef struct {
+    char  boneName[24] <name="Bone Name">;
+    uint  boneNameHash <name="Bone Name Hash",    comment=".ANI tracks are matched to bones by this", format=hex>;
+    int   boneParent   <name="Bone Parent",       comment="-1 = root">;
+    int   boneMirror   <name="Bone Is Mirrored?", comment="A mirrored animation takes this bone's motion from; -1 = none">;
+    float Basis[9]     <comment="Row-major 3x3: the frame rotation KEYS are authored in, q' = (w, M * xyz). Not a rest rotation">;
+} SKB_BONE <read=Str("%s | Parent: %d | Is Mirrored? %d", this.boneName, this.boneParent, this.boneMirror)>;
+
+typedef struct { char Name[30]; } SKB_FLAG_30 <read=this.Name>;
+typedef struct { char Name[16]; } SKB_FLAG_16 <read=this.Name>;
+
+//-----------------------------------------------------------------------------
+// AF user data list
+//-----------------------------------------------------------------------------
+
+typedef enum <uint> {
+    USERDATA_STRING = 0,
+    USERDATA_INT    = 1,
+    USERDATA_FLOAT  = 2
+} USERDATA_TYPE;
+
+typedef struct {
+    uint Key <format=hex>;
+    USERDATA_TYPE Type;
+    if (Type == USERDATA_STRING) {
+        string Value;
+        if (PaddingTo(sizeof(Value), 4)) ubyte Pad[PaddingTo(sizeof(Value), 4)] <hidden=true>;
+    } else if (Type == USERDATA_INT) int Value;
+    else float Value;
+} USERDATA_ITEM <optimize=false>;
+
+typedef struct {
+    uint Version <comment="1">;
+    uint Count;
+    if (Count > 0) USERDATA_ITEM Items[Count];
+} USERDATA_LIST <optimize=false>;
+
+//-----------------------------------------------------------------------------
+// BR2 / AF animation record
+//-----------------------------------------------------------------------------
+
+typedef struct { ushort Frame; ushort Type <comment="1 = Value indexes Strings">; uint Value; } BR2_EVENT;
+
+typedef struct {
+    char  effectFile[32] <name="Effect File">;
+    float Weight;
+    int   Frame;
+    ubyte Data[28];
+} AF_SOUND <read=this.effectFile>;
+
+typedef struct {
+    ushort Frame;
+    ushort Type <comment="1 = Value indexes Strings | 2 = Value indexes Sounds">;
+    uint   Value;
+    USERDATA_LIST userData <name="User Data">;
+} AF_EVENT <optimize=false>;
+
+typedef struct {
+    uint  A;
+    float B, C;
+    USERDATA_LIST userData <name="User Data">;
+} AF_LIST_B <optimize=false>;
+
+typedef struct { char Text[64]; } SKB_STRING_64 <read=this.Text>;
+
+typedef struct {
+    if (version == AEON_FLUX) char Name[64]; else char Name[30];
+    char  ANIFile[64] <comment="Relative to the game's ANIMATIONS folder">;
+    float frameRate;
+    uint  frameCount;
+    float frameTime;
+    int   Transition <comment="-2 loop, -1 hold, 0 once, else the next animation">;
+    float lastFrame;
+    uint  Flags <format=hex, comment="0x2 = mirrored (plays the mirror bones' motion)">;
+    uint  stringCount;
+    if (stringCount > 0) SKB_STRING_64 Strings[stringCount] <comment="Skeleton swaps / event arguments">;
+    if (version == AEON_FLUX) {
+        uint soundCount;
+        if (soundCount > 0) AF_SOUND Sounds[soundCount];
+        uint eventCount;
+        if (eventCount > 0) AF_EVENT Events[eventCount];
+    } else {
+        uint eventCount;
+        if (eventCount > 0) BR2_EVENT Events[eventCount];
+    }
+    uint listAData_Count;
+    if (listAData_Count > 0) uint listA_Data[listAData_Count];
+    uint listBData_Count;
+    if (listBData_Count > 0) {
+        if (version == AEON_FLUX) AF_LIST_B listB_Data[listBData_Count];
+        else ubyte listB_Data[listBData_Count * 12];
+    }
+} SKB_ANIMATION <optimize=false, read=Str("%s | %s | %u frames", this.Name, this.ANIFile, this.frameCount)>;
+
+//-----------------------------------------------------------------------------
+// BR1 inline animation
+//-----------------------------------------------------------------------------
+
+// About (q1, q3, q2): q = q2(C) * q1(A) * q3(B); angle = value * pi / 32768.
+typedef struct { short Frame; ushort A; ushort B; ushort C; } BR1_KEY_8 <read=Str("Frame %d (%.1f, %.1f, %.1f)", this.Frame, this.A * 180.0 / 32768, this.B * 180.0 / 32768, this.C * 180.0 / 32768)>;
+typedef struct { int Frame; VEC3F Value; } BR1_KEY_16 <read=Str("Frame %d (%f, %f, %f)", this.Frame, this.Value.X, this.Value.Y, this.Value.Z)>;
+typedef struct { uint Rotation; uint Scale; uint Translation; } BR1_TRACK <read=Str("Rotation: %u | Scale: %u | Translation: %u", this.Rotation, this.Scale, this.Translation)>;
+
+typedef struct {
+    char  Name[30];
+    float frameRate;
+    uint  Unused;
+    uint  frameCount;
+    uint  lastFrame;
+    FSkip(24); // Reserved
+    uint  numList24; if (numList24 > 0) ubyte List24[numList24 * 24];
+    uint  numList8;  if (numList8 > 0)  ubyte List8[numList8 * 8];
+    uint  numList4;  if (numList4 > 0)  uint  List4[numList4];
+    uint  numKeys8;
+    uint  numKeys16;
+    uint  trackCount <comment="One per bone (In bone order)">;
+    local int64 poolStart = FTell();
+    ubyte Pool[8 * (numKeys8 + 2 * numKeys16)] <comment="Raw; see Keys for the decoded view">;
+    if (trackCount > 0) BR1_TRACK Tracks[trackCount];
+    uint  RootKeys <comment="16-byte translation keys at the end of the pool">;
+    local int64 recordEnd = FTell();
+
+    // Decoded view of the pool: per track rotation (8 B), scale (16 B), translation (16 B), then root.
+    FSeek(poolStart);
+    struct {
+        for (t = 0; t < trackCount; t++) {
+            struct {
+                if (Tracks[t].Rotation > 0)    BR1_KEY_8  Rotation[Tracks[t].Rotation];
+                if (Tracks[t].Scale > 0)       BR1_KEY_16 Scale[Tracks[t].Scale];
+                if (Tracks[t].Translation > 0) BR1_KEY_16 Translation[Tracks[t].Translation] <comment="Offsets added to the bind translation">;
+            } Bone;
+        }
+        if (RootKeys > 0) BR1_KEY_16 Root[RootKeys];
+    } Keys;
+    FSeek(recordEnd);
+} BR1_ANIMATION <optimize=false, read=Str("%s | %u Frames", this.Name, this.frameCount)>;
+
+//=============================================================================
+// Execution
+//=============================================================================
+
+struct {
+    SKB_VERSION Version;
+    uint boneCount;
+    if (boneCount > 0) {
+        if (version == BLOODRAYNE) SKB_BONE_BR1 Bones[boneCount];
+        else                       SKB_BONE Bones[boneCount];
+    }
+
+    uint flagCount;
+    if (flagCount > 0) {
+        if (version == BLOODRAYNE) SKB_FLAG_30 Flags[flagCount];
+        else                       SKB_FLAG_16 Flags[flagCount];
+    }
+
+    uint animationCount;
+    if (animationCount > 0) {
+        if (version == BLOODRAYNE) BR1_ANIMATION Animations[animationCount];
+        else                       SKB_ANIMATION Animations[animationCount];
+    }
+} SKB <name="Terminal Reality Infernal Engine .SKB Skeleton">;

@@ -3,12 +3,44 @@
 //
 //      File: POD.bt
 //   Authors: Dodylectable
-//   Version: 1.0
-//   Purpose: Reverse engineering Terminal Reality's Infernal Engine archives
+//   Version: 2.1
+//   Purpose: Reverse engineering Terminal Reality's archives (Infernal Engine and its predecessors)
 //  Category: Archives
 // File Mask: *.POD
 //  ID Bytes: 50 4F 44 32 | 50 4F 44 33 | 50 4F 44 35 | 50 4F 44 36
-//   History: 
+//   History:
+//----------------------------------------------------------------------------
+
+// Revisions and their games:
+//   POD1: Terminal Velocity, Fury3, Monster Truck Madness, Nocturne's tground.pod (No magic)
+//   POD2: Nocturne, Blair Witch
+//   POD3: BloodRayne 1/2, Aeon Flux
+//   POD4: Unknown (Silent Hill: Book of Memories accepts it)
+//   POD5: The Walking Dead: Survival Instinct, Silent Hill: Book of Memories
+//   POD6: Ghostbusters: The Video Game (Remastered)
+//
+// Layout:
+//   POD1     : header (84), file table (40-byte entries, names inside), data
+//   POD2     : header (96), file table (20-byte entries), names, data, audit trail
+//   POD3/POD5: header (288 / 368), data, file table (20 / 28-byte entries), names, audit trail
+//   POD4     : As POD5 with POD3's 288-byte header
+//   POD6     : header (128), data, file table (24-byte entries, 16-aligned), names (each padded to a multiple of 16)
+
+// Silent Hill's level packages (PP2<level>.POD, revision 4096, priority 0) are POD5 archives with 32-byte entries. The game
+// never mounts them like the others: It reads a whole package into memory when its level loads (PP2GENERAL.POD
+// once, at the first level). It reads the data straight through, taking each file's size from the next entry's offset and
+// only the last one's from its own entry, so the data must follow the table order without gaps. Files are looked up by name
+// hash, then by name.
+
+// The file table is sorted by the lower-cased name compared as bytes ('_' sorts between upper and lower case).
+// Names are upper-case in POD1/2/3, lower-case in POD5/6, mixed case in Silent Hill's level packages.
+// Only POD6 compresses files: framed zlib (78 DA, level 9), flag 8, used only when it brings a file to 75% of its size or less; empty files are flagged too.
+
+// Checksums are CRC-32/MPEG-2 (poly 0x04C11DB7, init 0xFFFFFFFF, not reflected, no final XOR):
+//   POD2 header +0x04 over [0x08, EOF); POD3/POD5 header +0x04 over [0x08, header end), +0x10C over the file table and names, +0x11C over the audit trail; each entry's over its stored bytes.
+
+// The audit trail is the developers' log of the archive's edits: 312-byte records of who added, removed or changed which file appended by their packer.
+// TWD's W32FLASH.POD was made by another packer (revision 0, priority 1, unsorted names, its own +0x11C).
 //----------------------------------------------------------------------------
 
 LittleEndian();
@@ -16,113 +48,191 @@ LittleEndian();
 typedef enum <uint> {
     UNCOMPRESSED    = 0,
     COMPRESSED_ZLIB = 8
-} COMPRESSION_FLAG; // POD6 Only.
+} POD_COMPRESSION;
+
+typedef enum <uint> {
+    AUDIT_ADD    = 0,
+    AUDIT_REMOVE = 1,
+    AUDIT_CHANGE = 2
+} POD_AUDIT_ACTION;
 
 //----------------------------------------------------------------------------
+// CRC-32/MPEG-2, to recompute a checksum in the editor (010's own CRC32 is the reflected one with a final XOR).
+//----------------------------------------------------------------------------
+uint CRC_MPEG2(int64 Position, int64 Size) {
+    local uint  CRC = 0xFFFFFFFF;
+    local int64 i;
+    local int   Bit;
+    local uint  Top;
 
-typedef struct { // We peek at the first 3 bytes without declaring the magic yet, This is needed for games before the POD2 format.
-    local string magicCheck <hidden=true> = ReadString(0, 3);
+    for (i = 0; i < Size; i++) {
+        CRC ^= ((uint)ReadUByte(Position + i)) << 24;
+        for (Bit = 0; Bit < 8; Bit++) {
+            Top = CRC & 0x80000000;
+            CRC = CRC << 1;
+            if (Top) CRC ^= 0x04C11DB7;
+        }
+    }
+    return CRC;
+}
 
-    if (magicCheck == "POD") {
+//----------------------------------------------------------------------------
+// The name hash of Silent Hill's level packages: Upper-case name, 4294967291 is the largest prime below 2^32.
+//----------------------------------------------------------------------------
+uint PODNameHash(string Name) {
+    local int64 Hash = 0;
+    local int   i;
+
+    for (i = 0; i < Strlen(Name); i++) Hash = ((Hash + ToUpper(Name[i])) * 314159821L) % 4294967291L;
+    return (uint)Hash;
+}
+
+//----------------------------------------------------------------------------
+// Audit records (POD2 after the data, POD3/POD5 at EoF)
+//----------------------------------------------------------------------------
+typedef struct {
+    char             User[32]      <comment="The developer who made the change.">;
+    uint             Timestamp     <comment="Unix seconds.">;
+    POD_AUDIT_ACTION Action;
+    char             Path[264];
+    uint             fileTimestamp <name="File Timestamp", comment="The file's stamp at the time of the action.">;
+    uint             fileSize      <name="File Size",      comment="The file's size at the time of the action.">;
+} POD_AUDIT <read=Str("%s | %s | %s", this.User, EnumToString(this.Action), this.Path), optimize=false>;
+
+//----------------------------------------------------------------------------
+// Header
+//----------------------------------------------------------------------------
+typedef struct { // POD1 has no magic; It starts with the file count.
+    local string magicCheck      <hidden=true> = ReadString(0, 3);
+    local uint   stringTableSize <hidden=true> = 0;
+    local uint   auditFileCount  <hidden=true> = 0;
+
+    if (magicCheck != "POD") {
+        uint fileCount              <name="File Count">;
+        char archiveDescription[80] <name="Archive Description">;
+
+        local uint   archiveVersion  <hidden=true> = 1;
+        local uint   entrySize       <hidden=true> = 40;
+        local uint   fileTableOffset <hidden=true> = 84;
+        local string Magic           <hidden=true> = "POD1"; // For aesthetic reasons
+    } else {
         char Magic[4];
         if (Magic == "POD6") {
-            uint fileCount       <name="File Count">;
-            uint Version         <name="Version">;
-            uint fileTableOffset <name="File Table Offset">;
-            uint stringTableSize <name="String Table Size">;
+            uint  fileCount       <name="File Count">;
+            uint  Revision        <comment="1000; 992 in PATCH.POD.">;
+            uint  fileTableOffset <name="File Table Offset", comment="16-aligned.">;
+            uint  stringTableSize <name="String Table Size", comment="Each name is padded to a multiple of 16.">;
+            ubyte Padding[108];
 
             local uint   archiveVersion     <hidden=true> = 6;
             local uint   entrySize          <hidden=true> = 24;
-            local uint   stringTableOffset  <name="String Table Offset"> = fileTableOffset + (fileCount * entrySize);
-            local string archiveDescription <hidden=true> = "Ghostbusters: The Video Game Archive";
-        } 
-        else { // POD2, POD3, and POD5 all share the same header
-            uint headerUnknown <name="Header Unknown", format=hex>;
+            local string archiveDescription <hidden=true> = "";
+        } else if (Magic == "POD2" || Magic == "POD3" || Magic == "POD4" || Magic == "POD5") {
+            uint headerChecksum         <name="Header Checksum", comment="POD2: Over 0x08 -> EoF. | POD3/POD5: Over 0x08 -> Header End. | 0 in level packages.", format=hex>;
             char archiveDescription[80] <name="Archive Description">;
-            uint fileCount <name="File Count">;
+            uint fileCount              <name="File Count">;
+            uint auditFileCount         <name="Audit File Count", comment="312-byte records: after the data in POD2, at EOF in POD3/POD5.">;
+
             if (Magic == "POD2") {
-                uint Unknown <format=hex>;
+                local uint archiveVersion  <hidden=true> = 2;
+                local uint entrySize       <hidden=true> = 20;
+                local uint fileTableOffset <hidden=true> = 96;
+            } else {
+                uint Revision      <comment="1000 on almost every archive; BR1's edited language PODs 1020-1236, Silent Hill's level packages 4096.">;
+                uint Priority      <comment="1000; 0 in level packages. The mounted archives are sorted by it.">;
+                char Author[80]    <comment="Empty except in TWD's W32FLASH.POD: 'Terminal Reality, Inc.'">;
+                char Copyright[80] <comment="Empty except in TWD's W32FLASH.POD: 'Copyright (c) 2006 Terminal Reality'">;
 
-                local uint archiveVersion    <hidden=true> = 2;
-                local uint entrySize         <hidden=true> = 20;
-                local uint fileTableOffset   <name="File Table Offset"> = 96;
-                local uint stringTableOffset <name="String Table Offset"> = fileTableOffset + (fileCount * entrySize);
-            } 
-            else if (Magic == "POD3") {
-                FSkip(172); // Reserved
                 uint fileTableOffset <name="File Table Offset">;
-
-                local uint archiveVersion    <hidden=true> = 3;
-                local uint entrySize         <hidden=true> = 20;
-                local uint stringTableOffset <name="String Table Offset"> = fileTableOffset + (fileCount * entrySize);
-            }
-            else if (Magic == "POD5") {
-                FSkip(172); // Reserved
-                uint fileTableOffset <name="File Table Offset">;
-                uint Unknown         <format=hex>;
+                uint indexChecksum   <name="Index Checksum",    comment="CRC of the file table and the names.", format=hex>;
                 uint stringTableSize <name="String Table Size">;
+                uint recordCount     <name="Record Count",      comment="264-byte records after the names, untraced. 0 everywhere (garbage in TWD's W32FLASH.POD).">;
+                uint recordChecksum  <name="Record Checksum",   comment="Assumed: 0xFFFFFFFF everywhere, the CRC of nothing. 0 in level packages.", format=hex>;
+                uint auditChecksum   <name="Audit Checksum", comment="CRC of the audit trail (0xFFFFFFFF when there is none).", format=hex>;
 
-                local uint archiveVersion    <hidden=true> = 5;
-                local uint stringTableOffset <name="String Table Offset"> = FileSize() - stringTableSize;
-                local uint entrySize         <hidden=true> = (stringTableOffset - fileTableOffset) / fileCount;
+                if (Magic == "POD3") {
+                    local uint archiveVersion <hidden=true> = 3;
+                    local uint entrySize      <hidden=true> = 20;
+                } else if (Magic == "POD4") {
+                    local uint archiveVersion <hidden=true> = 4;
+                    local uint entrySize      <hidden=true> = 28;
+                } else {
+                    char nextArchive[80] <name="Next Archive", comment="Another POD the game mounts after this one. Empty everywhere (garbage in TWD's W32FLASH.POD).">;
+                    local uint archiveVersion <hidden=true> = 5;
+                    local uint entrySize      <hidden=true> = 28;
+                    // 28, or 32 in Silent Hill's level packages: The names end where the audit trail begins or at the end of the file.
+                    if (fileCount > 0) entrySize = (uint)((FileSize() - (int64)auditFileCount * 312 - stringTableSize - fileTableOffset) / fileCount);
+                    if (entrySize != 28 && entrySize != 32) Warning("Unexpected POD5 entry size: %u.", entrySize);
+                }
             }
+        } else {
+            Warning("Unrecognized POD magic '%s'. Expected POD2, POD3, POD4, POD5 or POD6.", Magic);
+            Exit(-1);
         }
     }
-    else { // Legacy Format (Fury3, Monster Truck Madness, Terminal Velocity)
-        uint fileCount               <name="File Count">;
-        char archiveDescription[80]  <name="Archive Description">;
+    local uint stringTableOffset <hidden=true> = fileTableOffset + fileCount * entrySize;
+} POD_HEADER <read=Str("%s | %u Files | \"%s\"", this.Magic, this.fileCount, this.archiveDescription)>;
 
-        local uint archiveVersion    <hidden=true> = 1;
-        local uint entrySize         <hidden=true> = 40;
-        local uint fileTableOffset   <hidden=true> = 84; 
-        local uint stringTableOffset <hidden=true> = 0;      // Doesn't exist.
-        local string Magic           <hidden=true> = "POD1"; // Doesn't exist, I just put it for aesthetic reasons lol.
-    }
-} POD_HEADER <read=Str("%s Archive | %u Files | ''%s''", this.Magic, this.fileCount, this.archiveDescription)>;
-
-typedef struct (uint Version, uint stringTableStart, uint entrySize) {
-    local uint64 entryStart <hidden=true> = FTell();
-
+//----------------------------------------------------------------------------
+// File table
+//----------------------------------------------------------------------------
+typedef struct (uint Version, uint entrySize, uint stringTableStart) {
     if (Version == 1) {
         char fileName[32] <name="File Name">;
-        uint fileSizeDisk <name="File Size">;
+        uint fileSize     <name="File Size">;
         uint fileOffset   <name="File Offset">;
-    }
-    else {
-        uint fileNameOffset <name="File Name Offset">;
-        if (Version >= 5) uint fileSizeDisk <name="File Size (Compressed)">;
-        else uint fileSizeDisk <name="File Size">;
-        uint fileOffset        <name="File Offset">;
-        
-        if (Version >= 5) uint fileSizeUncompressed    <name="File Size (Uncompressed)">;
-        if (Version == 6) { COMPRESSION_FLAG fileFlags <name="File Flags", format=hex>; FSkip(4); } // Reserved
-        else if (Version < 5) FSkip(8); // Reserved
+    } else {
+        uint fileNameOffset <name="File Name Offset", comment="From the start of the names.">;
+        uint fileSize       <name="File Size", comment="Stored (compressed) size.">;
+        uint fileOffset     <name="File Offset">;
+        if (Version >= 4) {
+            uint            uncompressedSize <name="Uncompressed Size">;
+            POD_COMPRESSION Compression      <comment="+0x10 in POD4, POD5 and POD6. No shipped POD5 file is compressed.">;
+        }
+        if (Version == 6) {
+            uint Reserved <comment="0 everywhere.">;
+        } else {
+            uint Timestamp    <comment="Unix seconds (0 on some BR2 LANGUAGE.POD entries).">;
+            if (entrySize == 32) {
+                uint Reserved <comment="0 everywhere (the upper half of a 64-bit timestamp?). The game doesn't read it.">;
+                uint nameHash <name="Name Hash", comment="PODNameHash(fileName): What the game looks the file up by.", format=hex>;
+            } else {
+                uint fileChecksum <name="File Checksum", comment="CRC of the stored bytes. An empty file: 0xFFFFFFFF in AF, 0 in TWD and Silent Hill.", format=hex>;
+            }
+        }
 
-        local uint64 returnPosition <hidden=true> = FTell();
+        local int64 returnPosition <hidden=true> = FTell();
         FSeek(stringTableStart + fileNameOffset);
         string fileName <name="File Name">;
         FSeek(returnPosition);
     }
 
-    local uint64 currentPosition <hidden=true> = FTell();
-    if (currentPosition - entryStart < entrySize) FSkip(entrySize - (currentPosition - entryStart));
-
-    local uint64 nextEntryPosition <hidden=true> = FTell();
-    if (fileSizeDisk > 0 && fileOffset > 0 && (fileOffset + fileSizeDisk <= FileSize())) { 
-        FSeek(fileOffset); 
-        byte fileData[fileSizeDisk] <name="File Data">; 
+    if (fileSize > 0 && fileOffset + fileSize <= FileSize()) {
+        local int64 nextEntry <hidden=true> = FTell();
+        FSeek(fileOffset);
+        ubyte fileData[fileSize] <name="File Data">;
+        FSeek(nextEntry);
     }
-    FSeek(nextEntryPosition);
-} POD_ENTRY <read=Str("%s | File Size: %u bytes | File Offset: %u", this.fileName, this.fileSizeDisk, this.fileOffset), optimize=false>;
+} POD_ENTRY <read=Str("%s | %u bytes at %u", this.fileName, this.fileSize, this.fileOffset), optimize=false>;
 
 //----------------------------------------------------------------------------
 
 struct {
     POD_HEADER Header;
+
     if (Header.fileCount > 0) {
         FSeek(Header.fileTableOffset);
-        POD_ENTRY Files(Header.archiveVersion, Header.stringTableOffset, Header.entrySize)[Header.fileCount];
+        POD_ENTRY Files(Header.archiveVersion, Header.entrySize, Header.stringTableOffset)[Header.fileCount];
+    }
+
+    if (Header.auditFileCount > 0) {
+        local int64 auditStart <hidden=true> = 0;
+        local int   i          <hidden=true>;
+        if (Header.archiveVersion == 2) { // POD2: right after the last file's data.
+            for (i = 0; i < Header.fileCount; i++)
+                if ((int64)Files[i].fileOffset + Files[i].fileSize > auditStart) auditStart = (int64)Files[i].fileOffset + Files[i].fileSize;
+        } else { auditStart = (int64)Header.stringTableOffset + Header.stringTableSize; }
+        FSeek(auditStart);
+        POD_AUDIT AuditLog[Header.auditFileCount];
     }
 } POD <name="Terminal Reality Infernal Engine .POD Archive">;
-
-//----------------------------------------------------------------------------

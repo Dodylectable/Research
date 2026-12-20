@@ -1,0 +1,290 @@
+//---------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: GB_SKB.bt
+//   Authors: Dodylectable
+//   Version: 1.2
+//   Purpose: Ghostbusters: The Video Game Remastered skeletons and animation lists (version 30),
+//            and Silent Hill: Book of Memories (PS Vita) and The Walking Dead: Survival Instinct (versions 36 and 48)
+//  Category: Animation
+// File Mask: *.skb
+//  ID Bytes: 1E 00 00 00 | 24 00 00 00 | 30 00 00 00
+//   History:
+//-----------------------------------------------------------------------------------
+//
+// Skeletons are stored in (skeletal\<group>\<name>.skb) next to the model that names "<name>.skl" in its dependency list.
+
+// BR2's 72-byte bone plus the index of its last descendant (Bones are stored depth-first) then the animation state names, the blend parameters and one record per animation the skeleton plays.
+// The rest translations are not here: they are the model's bind translations (parent-relative, model axes).
+// The bone basis is the frame the animation keys are written in, not a rest rotation (the rest pose has no rotation).
+
+// Name hash (3,142 / 3,142 bones): The level packages' file hash, h = ((h + upper(c)) * 314159821) % 4294967291 from 0.
+
+// Transition: -2 loops, -3 stays on the last frame, otherwise the index of the animation that follows. The three words at the end name animations by index too, so a new record can only go behind the last one.
+
+// Animation flags: 1 = mirrored left to right (each bone takes its Mirror bone's keys), 2 = played backwards, 4 = The .ANI is loaded on first use. 8, 16 and 32 occur too.
+// The same in the later games (The Walking Dead's hurt_L_arm plays hurt_R_arm.ani with 1).
+
+// LATER VERSIONS (Silent Hill 36, The Walking Dead 48): An animation is a state; An output node plus the nodes below it (Play a file, Layer, Blend, Crossfade, etc.).
+// The file starts with the node classes the game was built with and their versions; The game refuses a file whose table differs.
+// Node names aren't in the files: Classes go by a hash, h = h * 128 + (h >> 25) + c * 131073 over the letters and digits in lower case.
+
+LittleEndian();
+#include "../Common.bt"
+#include "GB_Shared.bt"
+
+typedef struct {
+    char  Name[24];
+    uint  nameHash <name="Name Hash", format=hex, comment="See above">;
+    int   Parent <comment="-1 = root">;
+    int   Mirror <comment="The mirrored bone (left / right)">;
+    float Basis[9] <comment="3x3; the frame the animation keys are written in">;
+    int   lastDescendant <name="Last Descendant", comment="Index of the last bone of this bone's subtree">;
+} GB_SKB_BONE <read=Str("%s | parent %d", this.Name, this.Parent)>;
+
+typedef struct { char Name[16]; } GB_SKB_STATE_NAME <read=this.Name>;
+
+typedef struct {
+    char  Name[24];
+    uint  Values[3] <comment="Untraced">;
+    float Minimum;
+    float Maximum;
+} GB_SKB_PARAMETER <read=Str("%s %g -> %g", this.Name, this.Minimum, this.Maximum)>;
+
+typedef struct {
+    char   Name[64];
+    uint   Values[2];
+    ubyte  Data[24];
+    uint   Value;
+} GB_SKB_ANIMATION_A <read=this.Name>;
+
+typedef struct {
+    ushort Frame;
+    ushort Type;
+    uint   Value;
+    GB_USER_DATA_LIST userData <name="User Data">;
+} GB_SKB_EVENT <optimize=false, read=Str("frame %u | type %u", this.Frame, this.Type)>;
+
+typedef struct {
+    uint Values[3];
+    GB_USER_DATA_LIST userData <name="User Data">;
+} GB_SKB_ANIMATION_D <optimize=false>;
+
+typedef struct {
+    char  Name[64];
+    char  aniFile[128] <name="ANI File">;
+    float frameRate <name="Frame Rate", comment="30 on nearly every record">;
+    uint  frameCount <name="Frame Count", comment="As in the .ani">;
+    float blendIn  <name="Blend In">;
+    float blendOut <name="Blend Out">;
+    uint  unknownB <name="Unknown B">;
+    int   Transition <comment="-2 = loop, -3 = hold, else the next animation's index">;
+    uint  Flags <format=hex, comment="1 = mirrored, 2 = backwards, 4 = loaded on first use">;
+    uint  countA <name="Count A">;
+    if (countA > 0) GB_SKB_ANIMATION_A recordsA[countA] <name="Records A", comment="100 bytes each, untraced">;
+    uint  countB <name="Count B">;
+    if (countB > 0) ubyte recordsB[68 * countB] <name="Records B", comment="68 bytes each, untraced">;
+    uint  eventCount <name="Event Count">;
+    if (eventCount > 0) GB_SKB_EVENT Events[eventCount];
+    uint  countC <name="Count C">;
+    if (countC > 0) uint valuesC[countC] <name="Values C">;
+    uint  countD <name="Count D">;
+    if (countD > 0) GB_SKB_ANIMATION_D recordsD[countD] <name="Records D">;
+    uint  hasExtra <name="Has Extra?">;
+    if (hasExtra) uint Extra[7] <comment="Untraced">;
+} GB_SKB_ANIMATION <optimize=false, read=Str("%s | %s", this.Name, this.aniFile)>;
+
+//---------------------------------------------------------------------------
+// Later versions: animation trees
+//---------------------------------------------------------------------------
+
+local uint SKBVersion <hidden=true> = 30;
+
+typedef enum <uint> {
+    NODE_ANIMATION          = 0x379EC0FF,
+    NODE_STATE              = 0xF066FF96,
+    NODE_OUTPUT             = 0x5686F88A,
+    NODE_RAW                = 0x81F1A508,
+    NODE_KINECT             = 0x0382ADE4,
+    NODE_IK                 = 0x1A1602D3,
+    NODE_LERP               = 0xF3F380B2,
+    NODE_CROSSFADE          = 0xA096D400,
+    NODE_LAYER              = 0x6F26136F,
+    NODE_ADD                = 0x04C7666D,
+    NODE_SUBTRACT           = 0xE08E864C,
+    NODE_SINGLE_FRAME       = 0xC358E84C,
+    NODE_INSTANCE           = 0x274FA664,
+    NODE_STATE_REFERENCE    = 0xB1E40BEE,
+    NODE_BONE_SET           = 0x6BA2C72D,
+    NODE_POSE_LAYER         = 0x5D301CDD,
+    NODE_PLAYBACK           = 0xE666FE2F,
+    NODE_CHANNEL            = 0x243FED2A,
+    NODE_CLIP               = 0x69D539F6,
+    NODE_ACCELERATION_CLAMP = 0x56834D3C,
+    NODE_CACHE              = 0xE20574D6,
+    NODE_MIRROR             = 0x9021F4F8,
+    NODE_RANDOM             = 0x0FE37414,
+    NODE_HIERARCHY_OUTPUT   = 0x476E9C98,
+    NODE_LIBRARY_OUTPUT     = 0x7765DFD3,
+    NODE_HIERARCHY_INSTANCE = 0x1053229E
+} GB_SKB_NODE_CLASS;
+
+// The fields each class adds to the common ones. Silent Hill only has the Layer's, 4 bytes.
+int GBSKBNodeExtra(uint Class) {
+    if (SKBVersion == 36) return (Class == NODE_LAYER) ? 4 : 0;
+    switch (Class) {
+        case NODE_IK:
+        case NODE_LAYER:              return 12;
+        case NODE_LERP:
+        case NODE_ADD:                return 8;
+        case NODE_SUBTRACT:
+        case NODE_SINGLE_FRAME:
+        case NODE_BONE_SET:
+        case NODE_ACCELERATION_CLAMP: return 4;
+        case NODE_POSE_LAYER:         return 16;
+        case NODE_CLIP:               return 20;
+        case NODE_CHANNEL:            return 67;
+    }
+    return 0;
+}
+
+typedef struct {
+    GB_SKB_NODE_CLASS Class <format=hex>;
+    uint Version;
+} GB_SKB_CLASS_VERSION <read=Str("%s v%u", EnumToString(this.Class), this.Version)>;
+
+typedef struct {
+    uint Values[3];
+    GB_USER_DATA_LIST userData <name="User Data">;
+} GB_SKB_NODE_D <optimize=false>;
+
+typedef struct {
+    int Node <comment="Index into the state's nodes">;
+    if (SKBVersion == 48) float Weight;
+} GB_SKB_INPUT <read=Str("node %d", this.Node)>;
+
+typedef struct {
+    GB_SKB_CLASS_VERSION Class;
+    if (SKBVersion == 48) string Name; else char Name[64];
+    char  aniFile[128] <name="ANI File">;
+    float frameRate <name="Frame Rate">;
+    uint  frameCount <name="Frame Count", comment="As in the .ani">;
+    float blendIn  <name="Blend In">;
+    float blendOut <name="Blend Out">;
+    uint  unknownB <name="Unknown B">;
+    int   Transition;
+    uint  Flags <format=hex, comment="1 = mirrored, 2 = backwards">;
+    uint  countA <name="Count A">;
+    if (countA > 0) ubyte recordsA[countA * ((SKBVersion == 48) ? 104 : 100)] <name="Records A", comment="100 bytes each (48: 104), untraced">;
+    uint  countB <name="Count B">;
+    if (countB > 0) ubyte recordsB[countB * ((SKBVersion == 48) ? 72 : 68)] <name="Records B", comment="68 bytes each (48: 72), untraced">;
+    uint  eventCount <name="Event Count">;
+    if (eventCount > 0) GB_SKB_EVENT Events[eventCount];
+    uint  countD <name="Count D">;
+    if (countD > 0) GB_SKB_NODE_D recordsD[countD] <name="Records D">;
+    uint  inputCount <name="Input Count">;
+    if (inputCount > 0) GB_SKB_INPUT Inputs[inputCount];
+    uint  parameterCount <name="Parameter Count">;
+    if (parameterCount > 0) ubyte Parameters[parameterCount * ((SKBVersion == 48) ? 6 : 4)] <comment="u32 parameter index each (48: u16 kind before it)">;
+    if (SKBVersion == 48) GB_USER_DATA_LIST userData <name="User Data">;
+    local int extraSize <hidden=true> = GBSKBNodeExtra(Class.Class);
+    if (extraSize > 0) ubyte Extra[extraSize] <comment="The class's own fields, untraced">;
+} GB_SKB_NODE <optimize=false, read=Str("%s | %s | %s", EnumToString(this.Class.Class), this.Name, this.aniFile)>;
+
+typedef struct {
+    GB_SKB_NODE_CLASS Class <format=hex, comment="The same as the node's own">;
+    GB_SKB_NODE Node;
+} GB_SKB_CHILD_NODE <optimize=false, read=Str("%s | %s", EnumToString(this.Class), this.Node.aniFile)>;
+
+typedef struct {
+    GB_SKB_NODE Output <comment="Its name is the animation's">;
+    uint nodeCount <name="Node Count">;
+    if (nodeCount > 0) GB_SKB_CHILD_NODE Nodes[nodeCount];
+    if (SKBVersion == 48) {
+        uint transitionCount <name="Transition Count">;
+        if (transitionCount > 0) ubyte Transitions[32 * transitionCount] <comment="32 bytes each, untraced">;
+    }
+    int Root <comment="Index of the root node">;
+    if (SKBVersion == 48) int unknownNode <name="Unknown Node">;
+} GB_SKB_STATE <optimize=false, read=Str("%s | %u nodes", this.Output.Name, this.nodeCount)>;
+
+typedef struct {
+    char Name[32];
+    if (SKBVersion == 36) uint Hash <format=hex>;
+} GB_SKB_STATE_NAME_2 <read=this.Name>;
+
+typedef struct {
+    uint Type <comment="1, 2 or 3 (a vector)">;
+    if (Type == 3) VEC3F Value; else float Value <comment="Type 1 or 2; which of them is an integer is untraced">;
+} GB_SKB_VALUE <optimize=false>;
+
+typedef struct {
+    if (SKBVersion == 48) {
+        string Name;
+        GB_SKB_VALUE Values[3];
+    }
+    else {
+        char  Name[24];
+        uint  Unknown;
+        float Minimum;
+        float Maximum;
+    }
+} GB_SKB_PARAMETER_2 <optimize=false, read=this.Name>;
+
+typedef struct {
+    char  firstBone[24] <name="First Bone">;
+    char  lastBone[24]  <name="Last Bone">;
+    float Weight;
+    uint  Unknown;
+} GB_SKB_BONE_RANGE <read=Str("%s to %s: %g", this.firstBone, this.lastBone, this.Weight)>;
+
+typedef struct {
+    string Name;
+    uint rangeCount <name="Range Count">;
+    if (rangeCount > 0) GB_SKB_BONE_RANGE Ranges[rangeCount];
+} GB_SKB_BONE_SET <optimize=false, read=this.Name>;
+
+typedef struct { string Value; } GB_SKB_STRING <optimize=false, read=this.Value>;
+
+//---------------------------------------------------------------------------
+// File
+//---------------------------------------------------------------------------
+
+struct {
+    uint Version <comment="30; 36 Silent Hill, 48 The Walking Dead">;
+    SKBVersion = Version;
+    if (Version != 30) {
+        uint classCount <name="Class Count">;
+        if (classCount > 0) GB_SKB_CLASS_VERSION Classes[classCount];
+    }
+    GB_DEPENDENCY_LIST Dependencies <comment="Every .ani the skeleton plays">;
+    uint boneCount <name="Bone Count">;
+    if (boneCount > 0) GB_SKB_BONE Bones[boneCount];
+    uint stateCount <name="State Count">;
+    if (Version == 30) {
+        if (stateCount > 0) GB_SKB_STATE_NAME States[stateCount] <comment="standAni, turnAni, ...">;
+        uint parameterCount <name="Parameter Count">;
+        if (parameterCount > 0) GB_SKB_PARAMETER Parameters[parameterCount] <comment="aimPitch -60..60, ...">;
+        uint animationCount <name="Animation Count">;
+        if (animationCount > 0) GB_SKB_ANIMATION Animations[animationCount];
+        uint Tail[3] <comment="Untraced">;
+    }
+    else {
+        if (stateCount > 0) GB_SKB_STATE_NAME_2 States[stateCount];
+        uint parameterCount <name="Parameter Count">;
+        if (parameterCount > 0) GB_SKB_PARAMETER_2 Parameters[parameterCount];
+        uint Unknown[3] <comment="Untraced">;
+        uint libraryCount <name="Library Count">;
+        if (libraryCount > 0) GB_SKB_STATE Library[libraryCount];
+        uint outputCount <name="Output Count">;
+        if (outputCount > 0) GB_SKB_STATE Outputs[outputCount];
+        if (Version == 48) {
+            uint boneSetCount <name="Bone Set Count">;
+            if (boneSetCount > 0) GB_SKB_BONE_SET boneSets[boneSetCount] <name="Bone Sets">;
+            uint stringCount <name="String Count">;
+            if (stringCount > 0) GB_SKB_STRING Strings[stringCount];
+            uint linkCount <name="Link Count">;
+            if (linkCount > 0) GB_LINK Links[linkCount];
+        }
+    }
+} SKB <name="Terminal Reality Infernal Engine .SKB Skeleton">;

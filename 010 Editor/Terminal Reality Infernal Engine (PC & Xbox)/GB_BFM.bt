@@ -1,0 +1,106 @@
+//---------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: GB_BFM.bt
+//   Authors: Dodylectable
+//   Version: 1.1
+//   Purpose: Ghostbusters: The Video Game Remastered skinned models (version 20), and
+//            Silent Hill: Book of Memories (PS Vita) and The Walking Dead: Survival Instinct (versions 22 and 23)
+//  Category: Models
+// File Mask: *.bfm
+//  ID Bytes: 14 00 00 00 9E 01 00 00 09 00 00 00 06 00 00 00 | 16 00 00 00 E7 01 00 00 | 17 00 00 00 FD 01 00 00
+//   History:
+//-----------------------------------------------------------------------------------
+
+// The skeletal models are stored in (skeletal\<group>\<name>.bfm); The skeleton is the .skb next to it.
+
+// BR2's BFM format but bigger: Four versions, A dependency list (names the .skl), seven counts, 58-byte parts, 92-byte tags (AF's 4x4 with the translation in the last row; the fourth column is 0xCDCDCDCD),
+// materials by name or inline, BR2's SoA bone arrays then bone palettes (A packet's vertices index its palette, not the skeleton), 64-byte morph names, The packet headers, padding to 16 and the geometry packet after packet without padding.
+
+// Vertex positions are in model space (BR2 / AF are bone-relative). Rest pose: No rotation; A bone's head is the sum of the bind translations down the .skb parents. One unit is a foot.
+
+// Fixed arrays: at most 200 parts, 200 bones, 1 LOD, 64 bones per palette; at least one material.
+// A packet's vertex description has to match one of the game's 27 built-in layouts exactly, offsets included, or it stops with "Unable to find vertex description".
+
+// Silent Hill (22, 487, 9, 6): the same layout, palettes of at most 32 bones, each packet's geometry padded to a multiple of 4 bytes. The Walking Dead (23, 509, 10, 6): The same layout.
+
+LittleEndian();
+#include "../Common.bt"
+#include "GB_Shared.bt"
+
+local int i <hidden=true>;
+local int j <hidden=true>;
+
+typedef struct {
+    char  Name[30];
+    uint  Bone;
+    VEC3F Minimum <comment="From the bone's head, along the axes of its .skb basis">;
+    VEC3F Maximum;
+} GB_BFM_PART <read=Str("%s | bone %u", this.Name, this.Bone)>;
+
+typedef struct {
+    char  Name[24];
+    int   Bone <comment="-1 = none">;
+    float Matrix[16] <comment="4x4, translation in the last row; the fourth column is uninitialized (0xCDCDCDCD)">;
+} GB_BFM_TAG <read=Str("%s | bone %d", this.Name, this.Bone)>;
+
+typedef struct {
+    uint Count;
+    if (Count > 0) uint Bones[Count] <comment="Skeleton bone per palette slot (at most 64, Silent Hill 32)">;
+} GB_BFM_PALETTE <read=Str("%u bones", this.Count)>;
+
+typedef struct {
+    uint Version <comment="6">;
+    uint Material;
+    uint Palette;
+    uint partCount <name="Part Count">;
+    if (partCount > 0) ushort Parts[partCount] <comment="Drawn when any of these parts is visible">;
+    uint excludedCount <name="Excluded Count">;
+    if (excludedCount > 0) ushort Excluded[excludedCount] <comment="...and none of these (dismemberment caps)">;
+    GB_RENDER_PACKET Packet;
+} GB_BFM_BONE_PACKET <read=Str("material %u | palette %u | %u verts", this.Material, this.Palette, this.Packet.vertexCount)>;
+
+typedef struct {
+    uint packetCount <name="Packet Count">;
+    if (packetCount > 0) GB_BFM_BONE_PACKET Packets[packetCount] <optimize=false>;
+} GB_BFM_LOD;
+
+struct {
+    struct {
+        uint Version <comment="20; 22 Silent Hill, 23 The Walking Dead">;
+        uint materialVersion     <name="Material Version", comment="414, 487, 509">;
+        GBMaterialVersion = materialVersion;
+        uint renderPacketVersion <name="Render Packet Version", comment="9, 9, 10">;
+        uint bonePacketVersion   <name="Bone Packet Version", comment="6">;
+        GB_DEPENDENCY_LIST Dependencies <comment="Names the .skl">;
+        uint lodCount     <name="LOD Count", comment="Ghostbusters allows one, The Walking Dead up to three">;
+        uint partCount    <name="Part Count">;
+        uint boneCount    <name="Bone Count">;
+        uint materialCount <name="Material Count">;
+        uint tagCount     <name="Tag Count">;
+        uint paletteCount <name="Palette Count">;
+        uint morphNameCount <name="Morph Name Count", comment="0 in every retail model">;
+        uint LODInfo[lodCount * 2] <name="LOD Info", comment="(1, 0) per LOD">;
+        char Skeleton[128] <comment="<group>\\<name>.skl">;
+    } Header;
+
+    if (Header.partCount > 0) GB_BFM_PART Parts[Header.partCount];
+    if (Header.tagCount > 0)  GB_BFM_TAG Tags[Header.tagCount];
+    for (i = 0; i < Header.materialCount; i++) GB_MODEL_MATERIAL Material;
+
+    struct {
+        VEC3F bindTranslations[Header.boneCount] <name="Bind Translations", comment="Parent-relative, model axes">;
+        VEC3F Bounds[Header.boneCount * 2] <comment="Minimum, maximum per bone: the vertices it moves, from its head, model axes">;
+        int   boneDataA[Header.boneCount] <name="Bone Data A", comment="As BR2: tool data">;
+        int   boneDataB[Header.boneCount] <name="Bone Data B", comment="As BR2: the child the bone is oriented to, -1 for leaves">;
+    } Bones;
+
+    if (Header.paletteCount > 0) GB_BFM_PALETTE Palettes[Header.paletteCount] <optimize=false>;
+    if (Header.morphNameCount > 0) char morphNames[Header.morphNameCount * 64] <name="Morph Names">;
+    GB_BFM_LOD LODs[Header.lodCount] <optimize=false>;
+    if (PaddingTo(FTell(), 16) > 0) ubyte Padding[PaddingTo(FTell(), 16)];
+
+    for (i = 0; i < Header.lodCount; i++)
+        for (j = 0; j < LODs[i].packetCount; j++)
+            GB_GEOMETRY Geometry(LODs[i].Packets[j].Packet);
+} BFM <name="Terminal Reality Infernal Engine .BFM Skeletal Mesh">;

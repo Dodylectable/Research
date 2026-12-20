@@ -1,0 +1,126 @@
+//-----------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: BFM.bt
+//   Authors: Dodylectable, BloodHammer, turfster (Initial Research)
+//   Version: 2.1
+//   Purpose: Terminal Reality's Infernal Engine skinned models (BloodRayne, BloodRayne 2, Aeon Flux)
+//  Category: Models
+// File Mask: *.BFM
+//  ID Bytes: 02 00 00 00 | 06 00 00 00 | 0B 00 00 00
+//   History:
+//-----------------------------------------------------------------------------------
+
+// Models are in Left Handed and in Y-Up space.
+
+LittleEndian();
+#include "../Common.bt"
+#include "Shared.bt"
+
+local int i <hidden=true>;
+
+typedef enum <uint> {
+    BLOODRAYNE   = 2,
+    BLOODRAYNE_2 = 6,
+    AEON_FLUX    = 11
+} BFM_VERSION;
+
+local uint fileVersion <hidden=true> = ReadUInt(0);
+if      (fileVersion == BLOODRAYNE)   Game = GAME_BR1;
+else if (fileVersion == BLOODRAYNE_2) Game = GAME_BR2;
+else if (fileVersion == AEON_FLUX)    Game = GAME_AF;
+else Error("BFM: Unknown Version %u (BR1 2, BR2 6, AF 11).", fileVersion);
+
+typedef struct {
+    BFM_VERSION Version;
+    if (Game == GAME_AF) uint subVersions[2] <name="Sub Versions", comment="(11, 2)">;
+    uint LODCount  <name="LOD Count",   comment="Exactly 1 (The engine rejects more)">;
+    uint meshCount <name="Mesh Count",  comment="<= 200">;
+    uint boneCount <name="Bone Count",  comment="BR1 <= 105 | BR2 <= 120 | AF <= 205">;
+    if (Game != GAME_BR1) { uint materialCount <name="Material Count">; uint tagCount <name="Tag Count">; }
+} BFM_HEADER;
+
+//-----------------------------------------------------------------------------------
+// Pieces
+//-----------------------------------------------------------------------------------
+
+typedef struct { VEC3F Minimum, Maximum; } BFM_BONE_BOUNDS;
+
+typedef struct {
+    VEC3F           bindTranslation[BFM.Header.boneCount]  <name="Bind Translation",  comment="Local translation from the parent bone's head">;
+    BFM_BONE_BOUNDS Bounds[BFM.Header.boneCount]           <comment="Each bone's vertex slots, bone-relative">;
+    int             boneData[BFM.Header.boneCount]         <name="Bone Data",         comment="0/1/2; No engine reads it">;
+    int             childOrientation[BFM.Header.boneCount] <name="Child Orientation", comment="Child the bone simulation aims at; -1 = leaf">;
+    if (Game == GAME_BR1) VEC3F groundOffset               <name="Ground Offset",     comment="(0, y, 0); y usually the model's lowest point">;
+} BFM_BONES;
+
+typedef struct {
+    uint A <comment="1">;
+    uint B <comment="0">;
+} BFM_LOD_INFO <name="LOD Information">;
+
+typedef struct {
+    char  meshName[30]        <name="Mesh Name">;
+    uint  meshOwningBoneIndex <name="Mesh Owning Bone Index">;
+    VEC3F boundingBoxMinimum  <name="Mesh Bounding Box Minimum", comment="Relative to the bone's head">;
+    VEC3F boundingBoxMaximum  <name="Mesh Bounding Box Maximum">;
+} BFM_SUBMESH <read=Str("%s | Owning Bone Index: %u", this.meshName, this.meshOwningBoneIndex)>;
+
+typedef struct {
+    char tagName[24]  <name="Tag Name">;
+    uint tagBoneIndex <name="Tag Bone Index">;
+    if (Game == GAME_AF) VEC4F Matrix[4] <comment="4x4, Translation (bone-relative) in the last row">;
+    else                 VEC4F Matrix[3] <comment="3x4, Translation (bone-relative) in the fourth column">;
+} BFM_TAG <read=Str("%s | Bone Index: %u", this.tagName, this.tagBoneIndex)>;
+
+typedef struct {
+    int Part       <comment="Part directory entry this packet draws">;
+    int SecondPart <comment="Another part it draws, -1 = none">;
+    RENDER_PACKET Packet;
+    PACKET_DATA Data(Packet.vertexType, Packet.vertexCount, Packet.faceCount);
+} BR1_BONE_PACKET <optimize=false, read=Str("part %d | %u verts", this.Part, this.Packet.vertexCount)>;
+
+typedef struct {
+    uint Version       <comment="3">;
+    uint materialIndex <name="Material Index">;
+    uint meshCount     <name="Mesh Count">;
+    if (meshCount > 0) ushort Parts[meshCount] <comment="Part directory entries this packet draws">;
+    uint excludedMeshCount <name="Excluded Mesh Count", comment="<= 12, like meshCount (The game has room for 12 of each)">;
+    if (excludedMeshCount > 0) ushort excludedMeshes[excludedMeshCount] <name="Excluded Meshes", comment="Part directory entries whose PRESENCE hides this packet: Stump caps shown once those parts are cut off">;
+    RENDER_PACKET Packet;
+} BFM_BONE_PACKET <optimize=false, read=Str("Material %u | %u Vertices", this.materialIndex, this.Packet.vertexCount)>;
+
+//===================================================================================
+// Execution
+//===================================================================================
+
+struct {
+    BFM_HEADER Header;
+    BFM_LOD_INFO LODInfo[Header.LODCount];
+    char skeletonPath[80] <name="Skeleton Path", comment="File Name & Extension + Original tool memory dump; The SKB this model uses">;
+    if (Header.meshCount > 0) BFM_SUBMESH Mesh[Header.meshCount];
+    if (Game != GAME_BR1 && Header.tagCount > 0) BFM_TAG Tag[Header.tagCount] <optimize=false>;
+
+    if (Game == GAME_BR1) BFM_MATERIAL_BR1 Material;
+    else for (i = 0; i < Header.materialCount; i++) BFM_MATERIAL Material(1);
+
+    BFM_BONES Skeleton;
+
+    if (Header.LODCount != 1) Warning("BFM: %u LODs; The engine accepts exactly one.", Header.LODCount);
+    struct {
+        uint packetCount <name="Packet Count">;
+        if (packetCount > 0) {
+            if (Game == GAME_BR1) BR1_BONE_PACKET Packets[packetCount];
+            else                  BFM_BONE_PACKET Packets[packetCount];
+        }
+    } BFM_LOD;
+
+    if (Game != GAME_BR1) {
+        Align(16);
+        struct {
+            for (i = 0; i < BFM_LOD.packetCount; i++) PACKET_DATA Packet(BFM_LOD.Packets[i].Packet.vertexType, BFM_LOD.Packets[i].Packet.vertexCount, BFM_LOD.Packets[i].Packet.faceCount);
+        } Geometry;
+    }
+
+    if (FTell() != FileSize()) Warning("BFM: stopped at 0x%Lx of 0x%Lx; every retail file ends exactly at its last packet.", FTell(), FileSize());
+} BFM <name="Terminal Reality Infernal Engine .BFM Skeletal Mesh">;

@@ -1,0 +1,438 @@
+//-----------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: BST.bt
+//   Authors: Dodylectable
+//   Version: 2.2
+//   Purpose: Terminal Reality's Infernal Engine levels (BloodRayne, BloodRayne 2, Aeon Flux)
+//  Category: Levels
+// File Mask: *.BST
+//  ID Bytes: 11 00 00 00 | 32 00 00 00 | 4F 00 00 00
+//   History:
+//-----------------------------------------------------------------------------------
+
+// Models are in Left Handed and in Y-Up space.
+
+LittleEndian();
+#include "../Common.bt"
+#include "Shared.bt"
+
+local int i <hidden=true>;
+local int s <hidden=true>;
+local int m <hidden=true>;
+local int64 mark <hidden=true>;
+
+typedef enum <uint> {
+    BLOODRAYNE   = 17,
+    BLOODRAYNE_2 = 50,
+    AEON_FLUX    = 79
+} BST_VERSION;
+
+local uint fileVersion <hidden=true> = ReadUInt(0);
+if      (fileVersion == BLOODRAYNE)   Game = GAME_BR1;
+else if (fileVersion == BLOODRAYNE_2) Game = GAME_BR2;
+else if (fileVersion == AEON_FLUX)    Game = GAME_AF;
+else    Error("BST: Unknown Version %u (BR1 17, BR2 50, AF 79).", fileVersion);
+
+local uint MESH_NO_GEOMETRY <hidden=true> = 0x20000;
+
+//===================================================================================
+// SKY
+//   A layer's fields are read as a chain. "texture" = char[64] + (BR2: u32, only when the name is
+//   set; an empty name ends the layer | AF: 2 x u32, always). "model" = char[128]; an empty one ends
+//   the layer. Numbers are runs of u32.
+//     Type 1 Dome:      Texture, 3, Model, 6
+//     Type 2 Billboard: Texture, 6 + 7 + 2
+//     Type 3 Cloud:     Texture, BR2 6 + 4 + 1 + 2 / AF 6 + 7 + 1 + 2
+//     Type 4 StarField: Texture, 1
+//     Type 5 (AF):      Texture, Model, 6 + 7
+//===================================================================================
+
+typedef enum <uint> {
+    SKY_DOME      = 1,
+    SKY_BILLBOARD = 2,
+    SKY_CLOUD     = 3,
+    SKY_STARFIELD = 4,
+    SKY_AF_TYPE5  = 5,
+} SKY_TYPE;
+
+typedef struct {
+    SKY_TYPE Type;
+    local int Stop = 0;
+    char Texture[64];
+    if (Game == GAME_AF) uint textureArguments[2];
+    else if (Texture[0] != 0) uint textureArgument;
+    else Stop = 1;
+    if (!Stop) {
+        if (Type == SKY_DOME) {
+            uint Values[3]; char Model[128];
+            if (Model[0] != 0) uint modelValues[6];
+        }
+        else if (Type == SKY_BILLBOARD)                   { uint Values[15]; }
+        else if (Type == SKY_CLOUD)                       { if (Game == GAME_AF) uint Values[16]; else uint Values[13]; }
+        else if (Type == SKY_STARFIELD)                   { uint Values[1]; }
+        else if (Type == SKY_AF_TYPE5 && Game == GAME_AF) { char Model[128]; if (Model[0] != 0) uint modelValues[13]; }
+    }
+} SKY_LAYER <optimize=false, read=Str("%s | %s", EnumToString(this.Type), this.Texture)>;
+
+//===================================================================================
+// SECTORS
+//===================================================================================
+
+typedef struct {
+    uint  Version <comment="BR2 3, AF 2">;
+    VEC3F boundingBoxMinimum <name="Bounding Box Minimum">;
+    VEC3F boundingBoxMaximum <name="Bounding Box Maximum">;
+    RENDER_PACKET Packet;
+} CMESH_HEADER;
+
+typedef struct {
+    uint ID       <comment="The mesh's material index">;
+    char Name[32] <comment="(multiple) = Every piece sharing this material merged">;
+    uint Flags    <comment="0x20000 = No Geometry", format=hex>;
+    if (Flags & MESH_NO_GEOMETRY) ubyte noGeometryData[52]; // [4+12+36]
+    else CMESH_HEADER Mesh;
+} SECTOR_MESH <optimize=false, read=Str("Material %u | %s", this.ID, this.Name)>;
+
+typedef struct {
+    char Name[32];
+    if (Game == GAME_AF) { uint Values[8] <comment="AF proxy: the geometry lives in the sector's bounding volume tree">; }
+    else {
+        uint triangleCount <name="Triangle Count">;
+        uint vertexCount <name="Vertex Count">;
+        if (triangleCount > 0) {
+            VEC3SS Vertices[vertexCount] <comment="Quantized">;
+            VEC3US Triangles[triangleCount];
+            ubyte  Surfaces[triangleCount];
+        }
+        ubyte Tail[48] <comment="u32, u32, u16, u16, 6 x u32, vec3f">;
+    }
+} COLLISION_PART <optimize=false, read=this.Name>;
+
+typedef struct {
+    uint Count;
+    if (Count > 0) uint Items[Count];
+} UINT32_LIST;
+
+typedef struct {
+    char  Name[64];
+    uint  Settings[5];
+    ubyte Settings72[72] <comment="Visibility, lighting, fog box">;
+
+    if (Game == GAME_AF) {
+        uint lightReferenceCount;
+        if (lightReferenceCount > 0) ubyte lightReferences[76 * lightReferenceCount] <comment="4 + 72 bytes per light; How they interleave is unverified">;
+        uint extraLightCount;
+        if (extraLightCount > 0) ubyte extraLights[72 * extraLightCount];
+    }
+
+    uint meshCount <name="Mesh Count">;
+    uint collisionCount <name="Collision Count">;
+    if (meshCount > 0)      SECTOR_MESH Meshes[meshCount];
+    if (collisionCount > 0) COLLISION_PART Collision[collisionCount];
+
+    if (Game == GAME_AF) BOUNDING_VOLUME_TREE Tree;
+
+    UINT32_LIST Lists[3] <optimize=false>;
+    if (Game == GAME_AF) {
+        uint  streamOffset <comment="Absolute offset of this sector's block: Mesh data then lightmap pages">;
+        uint  streamSize;
+        VEC3F boundingBoxMinimum <name="Bounding Box Minimum">;
+        VEC3F boundingBoxMaximum <name="Bounding Box Maximum">;
+    } else {
+        uint  TailA;
+        uint  TailB;
+        VEC3F TailVector;
+    }
+} SECTOR <optimize=false, read=Str("%s | %u meshes", this.Name, this.meshCount)>;
+
+//===================================================================================
+// PORTALS, BREAKERS, NAVIGATION
+//===================================================================================
+
+typedef struct { char Name[64]; } NAME64 <read=this.Name>;
+
+typedef struct {
+    char Name[32];
+    VEC3F A;
+    VEC3F B;
+    if (Game == GAME_AF) {
+        uint  Values[12];
+        VEC3F C;
+        uint  D;
+    } else uint Values[10];
+
+    uint sectorCount <name="Sector Count">;
+    if (sectorCount > 0) uint Sectors[sectorCount];
+
+    if (Game == GAME_AF) NAME64 Lights[3];
+} PORTAL <optimize=false, read=this.Name>;
+
+typedef struct {
+    string Text;
+    if (PaddingTo(sizeof(Text), 4)) ubyte Pad[PaddingTo(sizeof(Text), 4)] <hidden=true>;
+} PADDED_STRING <read=this.Text>;
+
+typedef struct {
+    ubyte Header[12];
+    uint  hasCollision <name="Has Collision?">;
+    if (hasCollision) COLLISION_PART Collision;
+    ubyte Tail[36];
+} BR2_BREAKER_PIECE <optimize=false>;
+
+typedef struct {
+    uint Version <comment="BR2 8, AF 10">;
+    char Name[32];
+    uint propertiesVersion <comment="BR2 1, AF 3">;
+    if (Game == GAME_AF) {
+        ubyte Properties[12];
+        uint  eventBaseVersion <comment="1">;
+        PADDED_STRING Strings[4] <optimize=false>;
+        uint  eventTail;
+    } else { ubyte Properties[268]; } // [12+128+64+64]
+    ubyte Settings[32]; // [4+4+24]
+    uint pieceCount <name="Piece Count">;
+    if (pieceCount > 0) {
+        if (Game == GAME_AF) ubyte Pieces[(16 + 36) * pieceCount];
+        else BR2_BREAKER_PIECE Pieces[pieceCount];
+    }
+} BREAKER <optimize=false, read=this.Name>;
+
+typedef struct {
+    CMESH_HEADER Header;
+    PACKET_DATA Data(Header.Packet.vertexType, Header.Packet.vertexCount, Header.Packet.faceCount);
+} INLINE_MESH <optimize=false>;
+
+typedef struct {
+    uint bitCount <name="Bit Count">;
+    if (bitCount > 0) uint Words[(bitCount + 31) >> 5];
+} BITSET;
+
+typedef struct {
+    short Node;
+    char  Name[16];
+} PATH_NODE_NAME <read=this.Name>;
+
+typedef struct {
+    VEC3F Position;
+    short Links[8] <comment="-1 = none">;
+    uint  Flags <format=hex>;
+} PATH_NODE;
+
+typedef struct {
+    uint Values[4]   <comment="Untraced; no shipped level has a navmesh">;
+    uint Value       <comment="Untraced">;
+    uint cornerCount <name="Corner Count">;
+    uint Corners[cornerCount];
+    int  Neighbors[cornerCount] <comment="-1 = none">;
+} NAV_POLYGON <optimize=false>;
+
+typedef struct {
+    uint Sector;
+    uint Mesh          <comment="Index in that sector's Meshes">;
+    uint Version       <comment="1">;
+    uint triangleCount <name="Triangle Count">;
+    uint edgeCount     <name="Edge Count">;
+    uint vertexCount   <name="Vertex Count">;
+    if (triangleCount > 0) VEC3US Triangles[triangleCount] <comment="Indices into VertexMap">;
+    if (edgeCount > 0)     VEC4US Edges[edgeCount]         <comment="Vertex A, vertex B, face 0, face 1 (0xFFFF = open)">;
+    if (vertexCount > 0)   ushort vertexMap[vertexCount]   <comment="Render-mesh vertex each manifold vertex sits on">;
+    VEC3F boundingBoxMinimum <name="Bounding Box Minimum", comment="= The paired mesh's bounds">;
+    VEC3F boundingBoxMaximum <name="Bounding Box Maximum">;
+} MANIFOLD_MESH <optimize=false, read=Str("sector %u mesh %u | %u tris", this.Sector, this.Mesh, this.triangleCount)>;
+
+//===================================================================================
+// BR1
+//===================================================================================
+
+typedef struct {
+    uint  Material;
+    char  Name[32];
+    uint  Flags <format=hex>;
+    VEC3F boundingBoxMinimum <name="Bounding Box Minimum">;
+    VEC3F boundingBoxMaximum <name="Bounding Box Maximum">;
+} BR1_ROOM_MESH <read=Str("Material %u | %s", this.Material, this.Name)>;
+
+typedef struct {
+    char Name[32];
+    uint triangleCount <name="Triangle Count">;
+    uint vertexCount <name="Vertex Count">;
+    if (triangleCount > 0) {
+        VEC3SS Vertices[vertexCount] <comment="Quantized">;
+        VEC3US Triangles[triangleCount];
+    }
+    ubyte Tail[32];
+} BR1_COLLISION <optimize=false, read=this.Name>;
+
+typedef struct {
+    char  Name[64];
+    ubyte Settings[156]; // [12+72+72]
+    uint  meshCount      <name="Mesh Count">;
+    uint  collisionCount <name="Collision Count">;
+    if (meshCount > 0)      BR1_ROOM_MESH Meshes[meshCount];
+    if (collisionCount > 0) BR1_COLLISION Collision[collisionCount];
+
+    uint NumList12; if (NumList12 > 0) ubyte List12[12 * NumList12];
+    uint NumList4A; if (NumList4A > 0) uint List4A[NumList4A];
+    uint NumList4B; if (NumList4B > 0) uint List4B[NumList4B];
+
+    ubyte Tail[20];
+} BR1_ROOM <optimize=false, read=Str("%s | %u meshes", this.Name, this.meshCount)>;
+
+typedef struct {
+    ubyte Data[88]; // [32+12+12+32]
+    uint Count;
+    if (Count > 0) ubyte Entries[8 * Count];
+} BR1_LIGHT <optimize=false>;
+
+//===================================================================================
+// Execution
+//===================================================================================
+
+struct {
+    if (Game == GAME_BR1) {
+        struct {
+            BST_VERSION Version;
+            uint  Unknown <format=hex>;
+            VEC3F Ambient;
+            uint  Values[13];
+            VEC3F Vector;
+            uint  More[6];
+        } Header;
+
+        uint materialCount;
+        if (materialCount > 0) BFM_MATERIAL_BR1 Materials[materialCount];
+
+        uint roomCount;
+        if (roomCount > 0)     BR1_ROOM Rooms[roomCount];
+
+        uint lightCount;
+        if (lightCount > 0)    BR1_LIGHT Lights[lightCount];
+
+        uint doorwayCount;
+        if (doorwayCount > 0)  ubyte Doorways[188 * doorwayCount];
+
+        struct {
+            uint Count;
+            uint Value;
+            if (Count > 0) ubyte Entries[32 * Count];
+        } Table32;
+
+        struct {
+            uint Count;
+            if (Count > 0) ubyte Entries[68 * Count];
+        } Table68;
+
+        // Geometry: every header first (7 u32 each), then every mesh's data in the same order.
+        local int64 headersStart <hidden=true> = FTell();
+        local int totalMeshes <hidden=true> = 0;
+        for (s = 0; s < roomCount; s++) totalMeshes += Rooms[s].meshCount;
+        if (totalMeshes > 0) RENDER_PACKET PacketHeaders[totalMeshes];
+        struct {
+            for (i = 0; i < totalMeshes; i++)
+                PACKET_DATA Mesh(PacketHeaders[i].vertexType, PacketHeaders[i].vertexCount, PacketHeaders[i].faceCount);
+        } Geometry;
+    }
+    else {
+        struct {
+            BST_VERSION Version;
+            if (Game == GAME_AF) {
+                uint  subVersions[7] <comment="11, 2, 2, 10, 3, 1, 37">;
+                uint  Value;
+                VEC3F Ambient;
+                ubyte More[16];
+            } else {
+                VEC3F Ambient;
+                uint  Flags <format=hex>;
+            }
+        } Header;
+
+        struct {
+            uint layerCount;
+            if (layerCount > 0) SKY_LAYER Layers[layerCount];
+            VEC3F Vector;
+            uint  Values[3];
+        } Sky;
+
+        if (Game == GAME_AF) ubyte Environment[48 + 12 + 24 + 300 + 8];
+        else                 ubyte Environment[4 + 40 + 12 + 24 + 300 + 8];
+
+        uint materialCount;
+        for (i = 0; i < materialCount; i++) BFM_MATERIAL Material(0);
+
+        uint sectorCount;
+        if (sectorCount > 0) SECTOR Sectors[sectorCount];
+
+        uint portalCount;
+        if (portalCount > 0) PORTAL Portals[portalCount];
+
+        uint lightCount;
+        if (lightCount > 0) {
+            if (Game == GAME_AF) ubyte Lights[280 * lightCount];
+            else                 ubyte Lights[332 * lightCount];
+        }
+
+        uint breakerCount;
+        if (breakerCount > 0) BREAKER Breakers[breakerCount];
+
+        uint meshCount;
+        if (meshCount > 0) INLINE_MESH Meshes[meshCount];
+
+        struct {
+            uint Count;
+            uint Value;
+            if (Count > 0) {
+                if (Game == GAME_AF) ubyte Nodes[48 * Count];
+                else                 ubyte Nodes[52 * Count];
+            }
+        } BSP;
+
+        if (Game == GAME_AF) {
+            struct {
+                uint  Version <comment="53">;
+                short nodeCount;
+                short nameCount;
+                short Unknown <comment="0..nodeCount">;
+                if (nodeCount > 0) {
+                    if (nameCount > 0) PATH_NODE_NAME Names[nameCount];
+                    PATH_NODE Nodes[nodeCount];
+                    BITSET Visibility;
+                }
+
+                uint navigationVertexCount;
+                uint navigationPolygonCount;
+                uint navigationUnknown <format=hex>;
+                if (navigationVertexCount > 0)  VEC3F NavVertices[navigationVertexCount];
+                if (navigationPolygonCount > 0) NAV_POLYGON NavPolygons[navigationPolygonCount];
+
+                uint manifoldCount;
+                if (manifoldCount > 0) MANIFOLD_MESH Manifolds[manifoldCount];
+            } Navigation;
+        } else {
+            struct {
+                short nodeCount;
+                short Unknown <format=hex>;
+                if (nodeCount > 0) {
+                    ubyte Nodes[40 * nodeCount];
+                    BITSET Visibility;
+                }
+            } Paths;
+        }
+
+        // GEOMETRY
+        for (s = 0; s < sectorCount; s++) {
+            if (Game == GAME_AF) FSeek(Sectors[s].streamOffset);
+            else Align(32);
+            struct {
+                for (m = 0; m < Sectors[s].meshCount; m++) {
+                    if (!(Sectors[s].Meshes[m].Flags & MESH_NO_GEOMETRY)) PACKET_DATA Mesh(Sectors[s].Meshes[m].Mesh.Packet.vertexType, Sectors[s].Meshes[m].Mesh.Packet.vertexCount, Sectors[s].Meshes[m].Mesh.Packet.faceCount);
+                }
+                if (Game == GAME_AF) {
+                    mark = Sectors[s].streamOffset + Sectors[s].streamSize - FTell();
+                    if (mark > 0) ubyte LightmapPages[mark] <comment="1024-byte B,G,R,A palette + swizzled 8-bit indices per page">;
+                }
+            } SectorGeometry;
+            if (Game != GAME_AF) Align(32);
+        }
+    }
+} BST <name="Terminal Reality Infernal Engine .BST Level">;

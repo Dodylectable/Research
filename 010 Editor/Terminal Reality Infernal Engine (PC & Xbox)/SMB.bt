@@ -1,0 +1,142 @@
+//-----------------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: SMB.bt
+//   Authors: Dodylectable, BloodHammer, turfster, sakis720 (Initial Research)
+//   Version: 3.0
+//   Purpose: Terminal Reality's Infernal Engine static models (BloodRayne, BloodRayne 2, Aeon Flux)
+//  Category: Models
+// File Mask: *.SMB
+//  ID Bytes: 04 00 00 00 | 6E 00 00 00 | 0C 00 00 00
+//   History:
+//-----------------------------------------------------------------------------------
+
+// Models are in Left Handed and in Y-Up space.
+
+LittleEndian();
+#include "../Common.bt"
+#include "Shared.bt"
+
+local int i <hidden=true>;
+
+typedef enum <uint> {
+    BLOODRAYNE   = 4,
+    BLOODRAYNE_2 = 110,
+    AEON_FLUX    = 12
+} SMB_VERSION;
+
+local uint fileVersion <hidden=true> = ReadUInt(0);
+if      (fileVersion == BLOODRAYNE)   Game = GAME_BR1;
+else if (fileVersion == BLOODRAYNE_2) Game = GAME_BR2;
+else if (fileVersion == AEON_FLUX)    Game = GAME_AF;
+else    Error("SMB: Unknown Version %u (BR1 4, BR2 110, AF 12).", fileVersion);
+
+//-----------------------------------------------------------------------------------
+// Pieces
+//-----------------------------------------------------------------------------------
+
+typedef struct {
+    char Name[32];
+    uint Version <comment="BR2 3, AF 4">;
+    if (Game == GAME_AF) uint surfaceType <comment="Whole-mesh surface class; 0/5/14/20/25... observed">;
+    uint vertexCount <name="Vertex Count">;
+    uint faceCount   <name="Face Count">;
+    if (vertexCount > 0) VEC3F Vertices[vertexCount];
+    if (faceCount > 0) {
+        VEC3US Triangles[faceCount];
+        ubyte  Surfaces[faceCount] <comment="Surface byte per triangle (0xFF = default)">;
+    }
+    if (Game == GAME_AF && vertexCount > 0 && faceCount > 0) BOUNDING_VOLUME_TREE Tree;
+} COLLISION_MESH <optimize=false, read=Str("%s | %u verts | %u tris", this.Name, this.vertexCount, this.faceCount)>;
+
+typedef struct { char Name[32]; } EMPTY <read=this.Name>;
+
+typedef struct {
+    char  Name[32];
+    short materialIndex <name="Mateiral Index">;
+    uint  Version <comment="BR2 3 | AF 2">;
+    VEC3F boundingBoxMinimum;
+    VEC3F boundingBoxMaximum;
+    RENDER_PACKET Packet;
+} MESH_HEADER <read=Str("%s | material %d | %u verts", this.Name, this.materialIndex, this.Packet.vertexCount)>;
+
+typedef struct {
+    VEC4F Rotation <comment="Layout is (W, X, Y, Z)">;
+    VEC3F Position;
+} PLACEMENT;
+
+typedef struct (int Count) { PLACEMENT Objects[Count]; } FRAME;
+
+//===================================================================================
+// BR2 / AF
+//===================================================================================
+
+struct {
+    if (Game != GAME_BR1) {
+        struct {
+            SMB_VERSION Version;
+            if (Game == GAME_AF) uint SubVersions[4] <comment="Material 11, mesh 2, render packet 2, collision 4">;
+            uint  meshCount;
+            uint  collisionMeshCount;
+            uint  emptyCount;
+            uint  materialCount;
+            uint  frameCount;
+            float frameRate;
+        } Header;
+
+        for (i = 0; i < Header.materialCount; i++) BFM_MATERIAL Material(1);
+        if (Header.collisionMeshCount > 0) COLLISION_MESH CollisionMeshes[Header.collisionMeshCount];
+        if (Header.emptyCount > 0)         EMPTY Empties[Header.emptyCount];
+        VEC3F boundingBoxMinimum <comment="Render + collision vertices as placed at frame 0">;
+        VEC3F boundingBoxMaximum;
+        if (Header.meshCount > 0) MESH_HEADER Meshes[Header.meshCount] <optimize=false>;
+
+        local int objectCount <hidden=true> = Header.meshCount + Header.collisionMeshCount + Header.emptyCount;
+        if (Header.frameCount > 1 || Header.emptyCount > 0) {
+            struct {
+                short Parents[objectCount] <comment="Per object (meshes, collision, empties); -1 = root. Placements aren't chained through these">;
+                for (i = 0; i < Header.frameCount; i++) FRAME Frame(objectCount);
+            } Placements;
+        }
+
+        Align(16);
+        struct {
+            for (i = 0; i < Header.meshCount; i++) PACKET_DATA Mesh(Meshes[i].Packet.vertexType, Meshes[i].Packet.vertexCount, Meshes[i].Packet.faceCount);
+        } Geometry;
+    }
+
+    //===================================================================================
+    // BR1
+    //===================================================================================
+    
+    else {
+        struct {
+            SMB_VERSION Version;
+            uint  subVersion <name="Sub Version", comment="Always 3">;
+            uint  meshCount  <name="Mesh Count">;
+            uint  Unknown    <comment="Always 0", format=hex>;
+            float frameRate  <name="Frame Rate", comment="Always 50 FPS">;
+        } Header;
+
+        for (i = 0; i < Header.meshCount; i++) {
+            struct {
+                char Name[32];
+                uint Visible     <comment="1">;
+                uint vertexCount <name="Vertex Count">;
+                uint frameCount  <name="Frame Count">;
+                uint faceCount   <name="Face Count">;
+                uint Flags       <comment="0: Render Mesh | 1: Collision Dummy">;
+                BFM_MATERIAL_BR1 Material;
+                if (frameCount == 1 && vertexCount > 0 && faceCount > 0 && Flags == 0) {
+                    RENDER_PACKET Packet;
+                    PACKET_DATA Data(Packet.vertexType, Packet.vertexCount, Packet.faceCount);
+                    VEC3F boundingBoxMinimum <name="Bounding Box Minimum">;
+                    VEC3F boundingBoxMaximum <name="Bounding Box Maximum">;
+                } else {
+                    if (vertexCount * frameCount > 0) VERTEX_SIMPLE FrameVertices[frameCount * vertexCount] <comment="Frame-major">;
+                    if (faceCount > 0) VEC3US Triangles[faceCount];
+                }
+            } Mesh <optimize=false, read=Str("%s | Flags: %u | %u Vertices", this.Name, this.Flags, this.vertexCount)>;
+        }
+    }
+} SMB <name="Terminal Reality Infernal Engine .SMB Static Mesh">;

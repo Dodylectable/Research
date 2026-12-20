@@ -1,0 +1,141 @@
+//---------------------------------------------------------------------------
+//--- 010 Editor Binary Template
+//
+//      File: GB_TEX.bt
+//   Authors: Dodylectable
+//   Version: 1.2
+//   Purpose: Ghostbusters: The Video Game Remastered textures (version 7), Silent Hill: Book of Memories (PS Vita) and The Walking Dead: Survival Instinct (version 8)
+//  Category: Images
+// File Mask: *.tex
+//  ID Bytes: 07 00 00 00 | 08 00 00 00
+//   History:
+//-----------------------------------------------------------------------------------
+
+// Textures are stored in (art\<name>.tex).
+
+// Level 0 comes first and each level is half the previous one. Block formats use max(1, w / 4) x max(1, h / 4) blocks per level; The others (w x h) / 4^level pixels.
+// A cubemap stores the whole chain six times (face order assumed +X, -X, +Y, -Y, +Z, -Z; not checked).
+// Every format is UNORM: The game never asks the GPU for an sRGB decode. It stops on more than log2(shorter side) + 1 levels and on more than one when that side isn't a power of two (2-4096; The Walking Dead up to 8192).
+
+// Normal maps are format 47, Two bytes per pixel: The first is Y, the second X (the shaders read them as .yx), Z is rebuilt. Y runs down the texture.
+
+// Version 8 has the same layout. The Walking Dead adds 46 (four half floats, the lightmaps: Linear), 64 (8-bit gray), 84 (a volume, width slices) and 107 (one half float, Linear).
+
+// Silent Hill (PS Vita): formats 65-89, every level of which is swizzled (Morton order): bit 0 of the index is Y's lowest, bit 1 X's and so on; A level that isn't square is a row or a column of squares.
+// Compressed formats swizzle their blocks. Format 67 is PVRTC-II at 4 bits per pixel, 4x4 pixels in 8 bytes: the low 32 bits are the 2-bit modulation values, the high 32 bits the hard transition flag (bit 31), color B (16-30) and color A (0-14), with bit 15 the modulation flag (Not set in any shipped block).
+// Level sizes are always (w x h) / 4^level pixels so a chain's last levels can be smaller than one block.
+// Retail ships 65, 67, 68, 72, 87 and 88; The others are only known by the game's names for them.
+
+LittleEndian();
+#include "../Common.bt"
+#include "GB_Shared.bt"
+
+typedef enum <uint> {
+    GB_TEX_B8G8R8A8      = 3,
+    GB_TEX_BC2           = 23,
+    GB_TEX_B8G8R8A8_CUBE = 24,
+    GB_TEX_BC1           = 43,
+    GB_TEX_R8G8          = 47,
+    GB_TEX_BC3           = 50,
+    GB_TEX_R8            = 55,
+    // The Walking Dead
+    GB_TEX_R16G16B16A16F = 46,
+    GB_TEX_GRAY8         = 64,
+    GB_TEX_VOLUME        = 84,
+    GB_TEX_R16F          = 107,
+    // Silent Hill: Book of Memories (swizzled)
+    GB_TEX_VITA_B8G8R8A8      = 65,
+    GB_TEX_VITA_PVRTC2_2      = 66,
+    GB_TEX_VITA_PVRTC2_4      = 67,
+    GB_TEX_VITA_B8G8R8A8_CUBE = 68,
+    GB_TEX_VITA_PVRTC2_2_CUBE = 69,
+    GB_TEX_VITA_BC1           = 70,
+    GB_TEX_VITA_BC2           = 71,
+    GB_TEX_VITA_BC3           = 72,
+    GB_TEX_VITA_L8A8          = 73,
+    GB_TEX_VITA_L8            = 74,
+    GB_TEX_VITA_B8G8R8        = 87,
+    GB_TEX_VITA_B8G8R8_CUBE   = 88,
+    GB_TEX_VITA_NORMAL        = 89
+} GB_TEX_FORMAT;
+
+int GBTexBlockBytes(uint F) {
+    switch (F) {
+        case GB_TEX_BC1: return 8;
+        case GB_TEX_BC2:
+        case GB_TEX_BC3: return 16;
+    }
+    return 0;
+}
+
+int GBTexPixelBits(uint F) {
+    switch (F) {
+        case GB_TEX_B8G8R8A8:
+        case GB_TEX_B8G8R8A8_CUBE:
+        case GB_TEX_VOLUME:
+        case GB_TEX_VITA_B8G8R8A8:
+        case GB_TEX_VITA_B8G8R8A8_CUBE: return 32;
+        case GB_TEX_VITA_B8G8R8:
+        case GB_TEX_VITA_B8G8R8_CUBE: return 24;
+        case GB_TEX_R8G8:
+        case GB_TEX_R16F:
+        case GB_TEX_VITA_NORMAL:
+        case GB_TEX_VITA_L8A8: return 16;
+        case GB_TEX_R8:
+        case GB_TEX_GRAY8:
+        case GB_TEX_VITA_L8:
+        case GB_TEX_VITA_BC2:
+        case GB_TEX_VITA_BC3: return 8;
+        case GB_TEX_VITA_PVRTC2_4:
+        case GB_TEX_VITA_BC1: return 4;
+        case GB_TEX_VITA_PVRTC2_2:
+        case GB_TEX_VITA_PVRTC2_2_CUBE: return 2;
+        case GB_TEX_R16G16B16A16F: return 64;
+    }
+    return 0;
+}
+
+int64 GBTexLevelSize(uint F, uint W, uint H, int Level) {
+    local int Block = GBTexBlockBytes(F);
+    local int64 BlocksW = (W >> Level) / 4;
+    local int64 BlocksH = (H >> Level) / 4;
+    if (BlocksW < 1) BlocksW = 1;
+    if (BlocksH < 1) BlocksH = 1;
+    if (Block > 0) return BlocksW * BlocksH * Block;
+    local int64 Size = ((int64)(W * H) >> (2 * Level)) * GBTexPixelBits(F) / 8;
+    if (F == GB_TEX_VOLUME) Size *= W; // as many slices as it is wide
+    return Size;
+}
+
+typedef struct (int Level, int64 Size) {
+    local int Index <hidden=true> = Level;
+    if (Size > 0) ubyte Data[Size];
+} GB_TEX_LEVEL <read=Str("Level %d", this.Index)>;
+
+typedef struct {
+    uint Version <comment="7; 8 Silent Hill and The Walking Dead">;
+    GB_DEPENDENCY_LIST Dependencies <comment="The source image">;
+    GB_TEX_FORMAT Format;
+    uint Width;
+    uint Height;
+    uint Flags <comment="DXT5: 8 = the alpha is used, 1 = it is (nearly) solid. 0 on almost every other format. A material's slot repeats them">;
+    uint mipCount <name="Mip Count", comment="Levels below the base: the file holds mipCount + 1">;
+    uint unknown5 <name="Unknown 5", comment="0 on every file checked">;
+    uint unknown6 <name="Unknown 6", comment="The Walking Dead: 0 or 1">;
+} GB_TEX_HEADER;
+
+typedef struct (int Face, int F, int W, int H, int Last) {
+    local int Index <hidden=true> = Face;
+    local int l <hidden=true>;
+    for (l = 0; l <= Last; l++) GB_TEX_LEVEL Levels(l, GBTexLevelSize(F, W, H, l));
+} GB_TEX_FACE <optimize=false, read=Str("Face %d", this.Index)>;
+
+local int f <hidden=true>;
+
+struct {
+    GB_TEX_HEADER Header;
+    if (Header.Format == GB_TEX_B8G8R8A8_CUBE || Header.Format == GB_TEX_VITA_B8G8R8A8_CUBE || Header.Format == GB_TEX_VITA_PVRTC2_2_CUBE || Header.Format == GB_TEX_VITA_B8G8R8_CUBE) {
+        for (f = 0; f < 6; f++) GB_TEX_FACE Faces(f, Header.Format, Header.Width, Header.Height, Header.mipCount);
+    }
+    else GB_TEX_FACE Image(0, Header.Format, Header.Width, Header.Height, Header.mipCount);
+} TEX <name="Terminal Reality Infernal Engine .TEX Texture">;
